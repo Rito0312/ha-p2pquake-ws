@@ -1010,3 +1010,152 @@ async def test_late_reenable_is_not_treated_as_reload(hass: HomeAssistant, freez
         await hass.async_block_till_done()
         assert entry.runtime_data.poller._resumed_since is None
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+WOLFX_WARN = {
+    "type": "jma_eew",
+    "EventID": "20250101120000",
+    "Serial": 3,
+    "AnnouncedTime": "2025/01/01 12:00:10",
+    "OriginTime": "2025/01/01 12:00:00",
+    "Hypocenter": "豊後水道",
+    "Latitude": 33.2,
+    "Longitude": 132.4,
+    "Magnitude": 6.5,
+    "Depth": 40,
+    "isTraining": False,
+    "isAssumption": False,
+    "isWarn": True,
+    "isCancel": False,
+    "WarnArea": [
+        {"Chiiki": "愛媛県南予", "Shindo1": "6弱", "Shindo2": "5強", "Time": "120015",
+         "Type": "警報", "Arrive": "未到達"},
+    ],
+}
+
+
+async def test_wolfx_second_source_fires_p2p_shaped_event(hass: HomeAssistant):
+    """Wolfx の警報は 556 と同じ形の p2pquake_eew（_source: wolfx）として発火する."""
+    from custom_components.p2pquake_ws.wolfx import WOLFX_EEW_URL
+
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_ENDPOINT: ENDPOINT_PRODUCTION})
+    entry.add_to_hass(hass)
+    events = async_capture_events(hass, EVENT_EEW)
+    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        wolfx = entry.runtime_data.wolfx_client
+        assert wolfx is not None and wolfx._url == WOLFX_EEW_URL
+        assert hass.states.get("binary_sensor.p2pquake_ws_wolfx_connected").state == "off"
+        wolfx._set_connected(True)
+        await hass.async_block_till_done()
+        assert hass.states.get("binary_sensor.p2pquake_ws_wolfx_connected").state == "on"
+
+        wolfx.handle_raw(json.dumps({"type": "heartbeat", "ver": 1, "id": "x", "timestamp": "1"}))
+        wolfx.handle_raw(json.dumps({**WOLFX_WARN, "Serial": 2, "isWarn": False, "WarnArea": []}))
+        await hass.async_block_till_done()
+        assert events == []
+
+        wolfx.handle_raw(json.dumps(WOLFX_WARN))
+        wolfx.handle_raw(json.dumps({**WOLFX_WARN, "Serial": 4}))  # 対象地域が増えない続報
+        await hass.async_block_till_done()
+        assert len(events) == 1
+        data = events[0].data
+        assert data["code"] == 556
+        assert data["_source"] == "wolfx"
+        assert data["_endpoint"] == ENDPOINT_PRODUCTION
+        assert data["issue"]["eventId"] == "20250101120000"
+        assert data["areas"][0] == {
+            "pref": "", "name": "愛媛県南予", "scaleFrom": 50, "scaleTo": 55,
+            "kindCode": "10", "arrivalTime": "2025/01/01 12:00:15",
+        }
+        assert isinstance(data["_issue_delay"], float)
+        assert "_p2p_delay" not in data
+        last_eew = hass.states.get("sensor.p2pquake_ws_last_eew")
+        assert last_eew.attributes["event_id"] == "20250101120000"
+
+        # 同じ地震の P2P地震情報の 556 も、経路が違うので発火する（オートメーション側で1回にまとめる）
+        p2p = {**EEW, "_id": "p2p-1", "issue": {"eventId": "20250101120000", "serial": "1"}}
+        entry.runtime_data.client.handle_raw(json.dumps(p2p))
+        await hass.async_block_till_done()
+        assert [e.data["_source"] for e in events] == ["wolfx", "ws"]
+
+        # 取消
+        wolfx.handle_raw(json.dumps({**WOLFX_WARN, "Serial": 5, "isCancel": True, "isWarn": False,
+                                     "WarnArea": []}))
+        await hass.async_block_till_done()
+        assert len(events) == 3
+        assert events[2].data["cancelled"] is True
+
+
+async def test_wolfx_cancel_passes_when_only_p2p_warned(hass: HomeAssistant):
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_ENDPOINT: ENDPOINT_PRODUCTION})
+    entry.add_to_hass(hass)
+    events = async_capture_events(hass, EVENT_EEW)
+    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        cancel = {**WOLFX_WARN, "EventID": EEW["issue"]["eventId"], "Serial": 2,
+                  "isCancel": True, "isWarn": False, "WarnArea": []}
+        entry.runtime_data.wolfx_client.handle_raw(json.dumps(cancel))
+        await hass.async_block_till_done()
+        assert events == []  # 警報を受けていない地震の取消は通さない
+        entry.runtime_data.client.handle_raw(json.dumps(EEW))
+        entry.runtime_data.wolfx_client.handle_raw(json.dumps({**cancel, "Serial": 3}))
+        await hass.async_block_till_done()
+        assert [e.data.get("cancelled") for e in events] == [False, True]
+
+
+async def test_wolfx_can_be_turned_off_and_is_not_used_in_sandbox(hass: HomeAssistant):
+    from custom_components.p2pquake_ws.const import CONF_WOLFX
+
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_ENDPOINT: ENDPOINT_PRODUCTION})
+    entry.add_to_hass(hass)
+    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        old = entry.runtime_data.wolfx_client
+        assert old is not None
+        assert hass.states.get("binary_sensor.p2pquake_ws_wolfx_connected") is not None
+
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_ENDPOINT: ENDPOINT_PRODUCTION, CONF_WOLFX: False}
+        )
+        await hass.async_block_till_done()
+        assert old.stopped
+        assert entry.runtime_data.wolfx_client is None
+        assert hass.states.get("binary_sensor.p2pquake_ws_wolfx_connected") is None
+
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_ENDPOINT: ENDPOINT_SANDBOX, CONF_WOLFX: True}
+        )
+        await hass.async_block_till_done()
+        assert entry.runtime_data.wolfx_client is None  # サンドボックスでは使わない
+
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_ENDPOINT: ENDPOINT_PRODUCTION, CONF_WOLFX: True}
+        )
+        await hass.async_block_till_done()
+        assert entry.runtime_data.wolfx_client is not None
+        assert hass.states.get("binary_sensor.p2pquake_ws_wolfx_connected").state == "off"
+
+
+async def test_unexpected_wolfx_task_exit_marks_disconnected(hass: HomeAssistant, caplog):
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_ENDPOINT: ENDPOINT_PRODUCTION})
+    entry.add_to_hass(hass)
+
+    async def _fail(self):
+        if self._url.startswith("wss://ws-api.wolfx.jp"):
+            self.connected = True
+            raise RuntimeError("boom")
+        await asyncio.Event().wait()
+
+    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _fail):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    assert "Wolfx の受信タスクが予期せず終了しました" in caplog.text
+    assert entry.runtime_data.wolfx_client.connected is False
+    assert entry.runtime_data.client.connected is False

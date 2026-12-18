@@ -1,0 +1,178 @@
+"""Wolfx の緊急地震速報を 556 の形に直す処理のテスト（HA 不要）.
+
+テストのデータは Wolfx の仕様（https://wolfx.jp/en/docs/open-api/）の項目に合わせて作った架空のもの。
+"""
+import copy
+
+from custom_components.p2pquake_ws.wolfx import (
+    EVENTS_MAX,
+    WolfxConverter,
+    scale_code,
+    to_p2p,
+)
+
+BASE = {
+    "type": "jma_eew",
+    "Title": "緊急地震速報（警報）",
+    "EventID": "20250101120000",
+    "Serial": 1,
+    "AnnouncedTime": "2025/01/01 12:00:10",
+    "OriginTime": "2025/01/01 12:00:00",
+    "Hypocenter": "豊後水道",
+    "Latitude": 33.2,
+    "Longitude": 132.4,
+    "Magunitude": 6.4,
+    "Magnitude": 6.5,
+    "Depth": 40,
+    "MaxIntensity": "6弱",
+    "isSea": True,
+    "isTraining": False,
+    "isAssumption": False,
+    "isWarn": True,
+    "isFinal": False,
+    "isCancel": False,
+    "WarnArea": [
+        # Shindo1 が上限、Shindo2 が下限
+        {"Chiiki": "愛媛県南予", "Shindo1": "6弱", "Shindo2": "5強", "Time": "120015",
+         "Type": "警報", "Arrive": "未到達"},
+        {"Chiiki": "大分県南部", "Shindo1": "5弱", "Shindo2": "4", "Time": "//////",
+         "Type": "警報", "Arrive": "既に到達と予測"},
+        {"Chiiki": "高知県西部", "Shindo1": "6強", "Shindo2": "不明", "Time": "120012",
+         "Type": "警報", "Arrive": "主要動到達時刻の予測なし（PLUM 法による予測）"},
+        {"Chiiki": "広島県南西部", "Shindo1": "4", "Shindo2": "3", "Time": "120020",
+         "Type": "予報", "Arrive": "未到達"},
+    ],
+}
+
+
+def msg(**changes):
+    m = copy.deepcopy(BASE)
+    m.update(changes)
+    return m
+
+
+def test_scale_code():
+    assert scale_code("1") == 10
+    assert scale_code("4") == 40
+    assert scale_code("5弱") == 45
+    assert scale_code("5+") == 50
+    assert scale_code("6強") == 60
+    assert scale_code("7") == 70
+    assert scale_code("不明") == -1
+    assert scale_code(None) == -1
+    assert scale_code("6弱以上") == 99
+    assert scale_code("over") == 99
+
+
+def test_warning_is_converted_like_p2p_556():
+    data = to_p2p(BASE)
+    assert data["code"] == 556
+    assert data["_id"] == "wolfx:20250101120000:1"
+    assert data["cancelled"] is False
+    assert data["test"] is False
+    assert data["issue"] == {"time": "2025/01/01 12:00:10", "eventId": "20250101120000", "serial": "1"}
+    hypo = data["earthquake"]["hypocenter"]
+    assert hypo["name"] == "豊後水道"
+    assert hypo["magnitude"] == 6.5  # 綴りの正しい Magnitude を優先
+    assert hypo["depth"] == 40
+    assert data["earthquake"]["originTime"] == "2025/01/01 12:00:00"
+    assert data["earthquake"]["condition"] == ""
+    # 予報の地域は入らない
+    names = [a["name"] for a in data["areas"]]
+    assert names == ["愛媛県南予", "大分県南部", "高知県西部"]
+    nanyo, oita, kochi = data["areas"]
+    assert (nanyo["scaleFrom"], nanyo["scaleTo"]) == (50, 55)
+    assert nanyo["kindCode"] == "10"
+    assert nanyo["arrivalTime"] == "2025/01/01 12:00:15"
+    assert oita["kindCode"] == "11"
+    assert "arrivalTime" not in oita  # "//////" は時刻なし
+    assert (kochi["scaleFrom"], kochi["scaleTo"]) == (-1, 60)
+    assert kochi["kindCode"] == "19"
+
+
+def test_unknown_values_and_assumed_hypocenter():
+    data = to_p2p(msg(Magnitude=0, Magunitude=0, Depth=0, isAssumption=True))
+    hypo = data["earthquake"]["hypocenter"]
+    assert hypo["magnitude"] == -1
+    assert hypo["depth"] == -1
+    assert data["earthquake"]["condition"] == "仮定震源要素"
+    # Magnitude が無ければ旧名の Magunitude を使う
+    m = msg()
+    del m["Magnitude"]
+    assert to_p2p(m)["earthquake"]["hypocenter"]["magnitude"] == 6.4
+
+
+def test_arrival_time_across_midnight():
+    m = msg(AnnouncedTime="2025/01/01 23:59:58",
+            WarnArea=[{"Chiiki": "愛媛県南予", "Shindo1": "5弱", "Shindo2": "4", "Time": "000005",
+                       "Type": "警報", "Arrive": "未到達"}])
+    assert to_p2p(m)["areas"][0]["arrivalTime"] == "2025/01/02 00:00:05"
+    m["WarnArea"][0]["Time"] = "999999"  # 読めない時刻
+    assert "arrivalTime" not in to_p2p(m)["areas"][0]
+
+
+def test_sequence_passes_only_new_warnings_and_their_cancel():
+    conv = WolfxConverter()
+    one_area = [BASE["WarnArea"][0], BASE["WarnArea"][3]]
+    # 予報だけの報は通さない
+    assert conv.handle(msg(Serial=1, isWarn=False, Title="緊急地震速報（予報）", WarnArea=[])) is None
+    # 警報が出たら通す
+    first = conv.handle(msg(Serial=2, WarnArea=one_area))
+    assert first is not None and [a["name"] for a in first["areas"]] == ["愛媛県南予"]
+    # 対象地域が増えない続報は通さない
+    assert conv.handle(msg(Serial=3, WarnArea=one_area)) is None
+    # 対象地域が増えたら通す
+    second = conv.handle(msg(Serial=4))
+    assert second is not None and len(second["areas"]) == 3
+    # 同じ報の再送・古い報は通さない
+    assert conv.handle(msg(Serial=4)) is None
+    assert conv.handle(msg(Serial=3, WarnArea=one_area)) is None
+    # 取消は1回だけ通す
+    cancel = conv.handle(msg(Serial=5, isCancel=True, isWarn=False, WarnArea=[]))
+    assert cancel is not None
+    assert cancel["cancelled"] is True and cancel["areas"] == []
+    assert cancel["_id"] == "wolfx:20250101120000:5:cancel"
+    assert conv.handle(msg(Serial=6, isCancel=True, isWarn=False, WarnArea=[])) is None
+    # 取り消された地震の警報はもう通さない
+    assert conv.handle(msg(Serial=7)) is None
+
+
+def test_cancel_of_unwarned_quake_is_dropped_unless_another_source_warned():
+    cancel = msg(Serial=2, isCancel=True, isWarn=False, WarnArea=[])
+    assert WolfxConverter().handle(copy.deepcopy(cancel)) is None
+    assert WolfxConverter(was_warned=lambda eid: False).handle(copy.deepcopy(cancel)) is None
+    conv = WolfxConverter(was_warned=lambda eid: eid == "20250101120000")
+    assert conv.handle(cancel)["cancelled"] is True
+
+
+def test_other_messages_and_bad_data_are_ignored():
+    conv = WolfxConverter()
+    assert conv.handle({"type": "heartbeat", "ver": 1, "id": "x", "timestamp": "1"}) is None
+    assert conv.handle({"type": "pong", "timestamp": "1"}) is None
+    assert conv.handle("text") is None
+    assert conv.handle(msg(EventID="")) is None
+    assert conv.handle(msg(Serial="1")) is None
+    assert conv.handle(msg(Serial=True)) is None
+    # 型の違う中身でも例外を出さない
+    weird = msg(Serial=1, WarnArea=[None, 1, {"Chiiki": 5, "Type": "警報"}, {"Type": "警報"}],
+                Latitude="x", Depth=None, AnnouncedTime=None)
+    data = conv.handle(weird)
+    assert data is not None and data["areas"] == []
+    assert data["earthquake"]["hypocenter"]["latitude"] is None
+
+
+def test_warning_without_areas_is_passed_once():
+    conv = WolfxConverter()
+    assert conv.handle(msg(Serial=1, WarnArea=[])) is not None
+    assert conv.handle(msg(Serial=2, WarnArea=[])) is None
+
+
+def test_training_is_marked_as_test():
+    assert WolfxConverter().handle(msg(isTraining=True))["test"] is True
+
+
+def test_old_events_are_forgotten():
+    conv = WolfxConverter()
+    for i in range(EVENTS_MAX + 5):
+        assert conv.handle(msg(EventID=f"ev{i}")) is not None
+    assert len(conv._events) == EVENTS_MAX

@@ -24,7 +24,9 @@ from .const import (
     CONF_ENDPOINT,
     CONF_HOME_AREA,
     CONF_IMAGE,
+    CONF_WOLFX,
     DEFAULT_IMAGE,
+    DEFAULT_WOLFX,
     DOMAIN,
     ENDPOINT_PRODUCTION,
     ENDPOINT_URLS,
@@ -83,6 +85,9 @@ class P2PQuakeOptionsFlow(OptionsFlow):
             vol.Required(CONF_ENDPOINT, default=current): ENDPOINT_SELECTOR,
             vol.Required(
                 CONF_IMAGE, default=options.get(CONF_IMAGE, DEFAULT_IMAGE)
+            ): BooleanSelector(),
+            vol.Required(
+                CONF_WOLFX, default=options.get(CONF_WOLFX, DEFAULT_WOLFX)
             ): BooleanSelector(),
         }
         if names:

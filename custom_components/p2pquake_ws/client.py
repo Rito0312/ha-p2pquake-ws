@@ -87,6 +87,7 @@ class P2PQuakeClient:
         stable_after: float = STABLE_AFTER,
         handshake_timeout: float = HANDSHAKE_TIMEOUT,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        name: str = "P2P地震情報 WebSocket",
     ) -> None:
         self._session = session
         self._url = url
@@ -99,6 +100,7 @@ class P2PQuakeClient:
         self._stable_after = stable_after
         self._handshake_timeout = handshake_timeout
         self._sleep = sleep
+        self._name = name  # ログに出す接続先の名前
         self._stopped = False
         self.connected = False
         self.connect_count = 0
@@ -149,7 +151,8 @@ class P2PQuakeClient:
             if remaining <= 0:
                 self.stall_count += 1
                 _LOGGER.warning(
-                    "%.0f 分間データを受信していないため接続し直します",
+                    "%s: %.0f 分間データを受信していないため接続し直します",
+                    self._name,
                     self._stall_timeout / 60,
                 )
                 return received
@@ -194,7 +197,8 @@ class P2PQuakeClient:
                     connected_at = loop.time()
                     _LOGGER.log(
                         logging.INFO if failures == 0 else logging.DEBUG,
-                        "P2P地震情報 WebSocket に接続: %s",
+                        "%s に接続: %s",
+                        self._name,
                         self._url,
                     )
                     self._set_connected(True)
@@ -222,7 +226,8 @@ class P2PQuakeClient:
                 stalled = self.stall_count != stall_before
                 _LOGGER.log(
                     logging.WARNING if failures == 1 and not stalled else logging.DEBUG,
-                    "P2P地震情報 WebSocket から切断されました (%s)。再接続します",
+                    "%s から切断されました (%s)。再接続します",
+                    self._name,
                     reason,
                 )
                 wait = backoff * random.uniform(1 - BACKOFF_JITTER, 1 + BACKOFF_JITTER)

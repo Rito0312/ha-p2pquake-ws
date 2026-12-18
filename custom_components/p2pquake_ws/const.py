@@ -25,3 +25,7 @@ SIGNAL_REST = f"{DOMAIN}_rest"
 CONF_IMAGE = "image"
 CONF_HOME_AREA = "home_area"
 DEFAULT_IMAGE = True
+
+# 2本目の受信経路（Wolfx の緊急地震速報。警報と、その取消だけを 556 の形で発火する。本番のみ）
+CONF_WOLFX = "wolfx"
+DEFAULT_WOLFX = True

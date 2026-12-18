@@ -6,6 +6,9 @@
 
 受信経路は WebSocket（client.py）と、その予備の JSON API（poller.py、本番のみ）。
 どちらで届いても ingest.py で重複を除き、同じ処理を通す（イベントの `_source` で区別できる）。
+本番では、P2P地震情報とは別の配信元 Wolfx（wolfx.py）からも緊急地震速報（警報と取消）を受け、
+同じ `p2pquake_eew` イベントとして発火する（`_source: wolfx`）。P2P地震情報が止まっても警報が届く。
+同じ地震の警報は経路ごとに発火するので、オートメーションは eventId で1回だけ動かすこと。
 """
 from __future__ import annotations
 
@@ -28,15 +31,18 @@ from homeassistant.util import dt as dt_util
 
 from . import render
 from .client import Deduplicator, P2PQuakeClient, message_id
-from .ingest import SOURCE_WS, Ingest
+from .ingest import SOURCE_WOLFX, SOURCE_WS, Ingest
 from .poller import RESUME_WITHIN, P2PQuakePoller, parse_time
+from .wolfx import WOLFX_EEW_URL, WOLFX_STALL_TIMEOUT, WolfxConverter
 from .const import (
     CODE_EEW,
     CODE_QUAKE,
     CONF_ENDPOINT,
     CONF_HOME_AREA,
     CONF_IMAGE,
+    CONF_WOLFX,
     DEFAULT_IMAGE,
+    DEFAULT_WOLFX,
     DOMAIN,
     ENDPOINT_PRODUCTION,
     ENDPOINT_SANDBOX,
@@ -70,6 +76,8 @@ class RuntimeData:
     client: P2PQuakeClient
     endpoint: str
     poller: P2PQuakePoller | None = None
+    wolfx_client: P2PQuakeClient | None = None
+    wolfx_option: bool = DEFAULT_WOLFX  # オプションの設定値
     eew_serials: dict[str, int] = field(default_factory=dict)
     last_eew_at: datetime | None = None
     last_eew: dict[str, Any] | None = None
@@ -109,10 +117,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
         # P2P が情報を受け付けた時刻から HA が受け取るまでの秒数（遅れの確認用）
         if (p2p_time := parse_time(data.get("time"))) is not None:
             event_data["_p2p_delay"] = round((now - p2p_time).total_seconds(), 1)
+        # 気象庁の発表時刻から HA が受け取るまでの秒数（経路をまたいで比べられる。発表時刻は秒まで）
+        issue = data.get("issue")
+        if isinstance(issue, dict) and (issued := parse_time(issue.get("time"))) is not None:
+            event_data["_issue_delay"] = round((now - issued).total_seconds(), 1)
         return event_data
 
-    def _eew_is_stale(data: dict[str, Any]) -> bool:
-        """同じ地震の、既に受け取った報より古い報か（WS と REST で順番が入れ替わった場合）."""
+    def _eew_is_stale(data: dict[str, Any], source: str) -> bool:
+        """同じ地震の、既に受け取った報より古い報か（WS と REST で順番が入れ替わった場合）.
+
+        Wolfx の報の番号は P2P地震情報の 556 の番号と同じとは限らないので、別々に比べる。
+        """
         issue = data.get("issue")
         if not isinstance(issue, dict) or not issue.get("eventId"):
             return False
@@ -121,6 +136,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
         except ValueError:
             return False
         key = str(issue["eventId"])
+        if source == SOURCE_WOLFX:
+            key = f"{SOURCE_WOLFX}:{key}"
         seen = runtime.eew_serials.get(key)
         if seen is not None and serial < seen:
             return True
@@ -141,7 +158,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
         if code != CODE_EEW:
             return
         now = dt_util.utcnow()
-        stale = _eew_is_stale(data)
+        stale = _eew_is_stale(data, source)
         event_data = _base_event_data(data, source, now)
         if hass.state is CoreState.running:
             _fire(event_data)
@@ -264,9 +281,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
         session, url, lambda data: ingest.handle(data, SOURCE_WS), _on_status
     )
     image_option = bool(entry.options.get(CONF_IMAGE, DEFAULT_IMAGE))
+    wolfx_option = bool(entry.options.get(CONF_WOLFX, DEFAULT_WOLFX))
     runtime = RuntimeData(
         client=client,
         endpoint=endpoint,
+        wolfx_option=wolfx_option,
         image_option=image_option,
         image_enabled=image_option,
         home_area=str(entry.options.get(CONF_HOME_AREA) or ""),
@@ -294,6 +313,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
             quake_ready=_quake_ready,
             on_status=_on_rest_status,
         )
+        if wolfx_option:
+            # P2P地震情報（WS・REST）でその地震の警報を受け取っていれば、Wolfx の取消も通す
+            converter = WolfxConverter(
+                was_warned=lambda event_id: event_id in runtime.eew_serials
+            )
+
+            def _on_wolfx(msg: dict[str, Any]) -> None:
+                if (data := converter.handle(msg)) is not None:
+                    ingest.handle(data, SOURCE_WOLFX)
+
+            runtime.wolfx_client = P2PQuakeClient(
+                session,
+                WOLFX_EEW_URL,
+                _on_wolfx,
+                _on_status,
+                stall_timeout=WOLFX_STALL_TIMEOUT,
+                name="Wolfx 緊急地震速報 WebSocket",
+            )
     entry.runtime_data = runtime
 
     # 地図・対応表・フォントのファイルはイベントループの外で読んでおく
@@ -323,6 +360,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
             entity_id = registry.async_get_entity_id(platform, DOMAIN, f"{entry.entry_id}_{key}")
             if entity_id:
                 registry.async_remove(entity_id)
+
+    if runtime.wolfx_client is None:
+        # Wolfx を使わない（オフ・サンドボックス）なら、その接続状態のエンティティを登録から外す
+        registry = er.async_get(hass)
+        entity_id = registry.async_get_entity_id(
+            "binary_sensor", DOMAIN, f"{entry.entry_id}_wolfx_connected"
+        )
+        if entity_id:
+            registry.async_remove(entity_id)
 
     if endpoint == ENDPOINT_SANDBOX:
         ir.async_create_issue(
@@ -358,6 +404,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
     task.add_done_callback(_on_task_done)
     entry.async_on_unload(client.stop)
 
+    if (wolfx_client := runtime.wolfx_client) is not None:
+        wolfx_task = entry.async_create_background_task(
+            hass, wolfx_client.run(), f"{entry.domain}_wolfx"
+        )
+
+        @callback
+        def _on_wolfx_done(t: asyncio.Task[None]) -> None:
+            if t.cancelled() or wolfx_client.stopped:
+                return
+            _LOGGER.error(
+                "Wolfx の受信タスクが予期せず終了しました。2本目の経路で受信できません: %r",
+                t.exception(),
+            )
+            wolfx_client.connected = False
+            async_dispatcher_send(hass, SIGNAL_UPDATE)
+
+        wolfx_task.add_done_callback(_on_wolfx_done)
+        entry.async_on_unload(wolfx_client.stop)
+
     if (poller := runtime.poller) is not None:
         poller_task = entry.async_create_background_task(
             hass, poller.run(), f"{entry.domain}_rest"
@@ -391,7 +456,12 @@ async def _async_reload(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> None
         CONF_ENDPOINT, entry.data.get(CONF_ENDPOINT, ENDPOINT_PRODUCTION)
     )
     image_option = bool(entry.options.get(CONF_IMAGE, DEFAULT_IMAGE))
-    if endpoint == runtime.endpoint and image_option == runtime.image_option:
+    wolfx_option = bool(entry.options.get(CONF_WOLFX, DEFAULT_WOLFX))
+    if (
+        endpoint == runtime.endpoint
+        and image_option == runtime.image_option
+        and wolfx_option == runtime.wolfx_option
+    ):
         runtime.home_area = str(entry.options.get(CONF_HOME_AREA) or "")
         return
     await hass.config_entries.async_reload(entry.entry_id)

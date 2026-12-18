@@ -16,6 +16,7 @@ _LOGGER = logging.getLogger(__name__)
 
 SOURCE_WS = "ws"
 SOURCE_REST = "rest"
+SOURCE_WOLFX = "wolfx"  # 2本目の受信経路（wolfx.py で 556 の形に直したもの）
 CODES = (551, 556)
 
 IngestCallback = Callable[[dict[str, Any], str], None]

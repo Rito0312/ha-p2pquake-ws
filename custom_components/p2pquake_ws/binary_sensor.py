@@ -1,4 +1,4 @@
-"""接続状態（WebSocket）と取得状態（JSON API、予備の受信）."""
+"""接続状態（WebSocket・Wolfx）と取得状態（JSON API、予備の受信）."""
 from __future__ import annotations
 
 import time
@@ -32,6 +32,8 @@ async def async_setup_entry(
     entities: list[BinarySensorEntity] = [ConnectedSensor(entry, "connected")]
     if entry.runtime_data.poller is not None:  # 本番のときだけ（サンドボックスでは作らない）
         entities.append(RestSensor(entry, "rest"))
+    if entry.runtime_data.wolfx_client is not None:  # 本番で Wolfx をオンにしたときだけ
+        entities.append(WolfxConnectedSensor(entry, "wolfx_connected"))
     async_add_entities(entities)
 
 
@@ -50,6 +52,29 @@ class ConnectedSensor(P2PQuakeEntity, BinarySensorEntity):
             "endpoint": self._runtime.endpoint,
             "connect_count": self._runtime.client.connect_count,
             "stall_reconnect_count": self._runtime.client.stall_count,
+        }
+
+
+class WolfxConnectedSensor(P2PQuakeEntity, BinarySensorEntity):
+    """2本目の受信経路（Wolfx の WebSocket）につながっているか."""
+
+    _platform_domain = "binary_sensor"
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    @property
+    def is_on(self) -> bool:
+        client = self._runtime.wolfx_client
+        return client is not None and client.connected
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        client = self._runtime.wolfx_client
+        if client is None:
+            return {}
+        return {
+            "connect_count": client.connect_count,
+            "stall_reconnect_count": client.stall_count,
         }
 
 

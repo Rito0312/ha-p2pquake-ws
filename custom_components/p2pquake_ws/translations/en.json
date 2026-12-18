@@ -19,11 +19,13 @@
         "data": {
           "endpoint": "Endpoint",
           "image": "Create images",
-          "home_area": "Your area (JMA subdivision area)"
+          "home_area": "Your area (JMA subdivision area)",
+          "wolfx": "Also receive EEW warnings from Wolfx"
         },
         "data_description": {
           "image": "Creates image.p2pquake_ws_eew_map for each EEW and image.p2pquake_ws_quake_map for each earthquake information message (1280x800 PNG). Images are made after the event is fired, so events are never delayed.",
-          "home_area": "Area shown large on the image (forecast intensity and arrival time for EEW, observed intensity for earthquake information). If empty, the areas with the strongest shaking are listed."
+          "home_area": "Area shown large on the image (forecast intensity and arrival time for EEW, observed intensity for earthquake information). If empty, the areas with the strongest shaking are listed.",
+          "wolfx": "A second source, independent of P2P地震情報 (production only). Only warnings and their cancellations are fired, as p2pquake_eew events with _source \"wolfx\". The same earthquake is fired once per source, so let automations act once per issue.eventId. Wolfx is an unofficial project; see its terms at https://wolfx.jp/en/legal/terms."
         }
       }
     }
@@ -48,6 +50,9 @@
       },
       "rest": {
         "name": "JSON API fetch"
+      },
+      "wolfx_connected": {
+        "name": "Wolfx connection"
       }
     },
     "button": {

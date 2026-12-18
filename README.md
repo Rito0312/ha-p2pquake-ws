@@ -35,12 +35,24 @@
     オートメーション側で `issue.eventId` などを永続的に記録して重複を除いてください
   - HTTP 429・5xx のときだけ待ちを伸ばす（最大60秒、Retry-After に従う）。タイムアウトなどでは周期を保つ
   - 1分あたり最大10回（公式の上限は60回/分/IP）
+- [Wolfx](https://wolfx.jp/) の緊急地震速報 WebSocket（`wss://ws-api.wolfx.jp/jma_eew`）による2本目の受信（本番のみ、オプション、既定でオン）
+  - P2P地震情報のサーバーは冗長化されていないため、別の配信元からも受ける。P2P地震情報が止まったり遅れたりしても警報が届く
+  - 通すのは **警報**（`isWarn`）と、警報を出した地震の **取消** だけ。予報だけの報は発火しない
+  - 556 と同じ形（`earthquake`・`issue`・`areas`）に直し、`_source: wolfx` を付けて `p2pquake_eew` を発火する。
+    `areas` は警報の対象地域だけ（Wolfx の `Shindo1`＝上限を `scaleTo`、`Shindo2`＝下限を `scaleFrom` に）
+  - Wolfx は同じ地震の報を何十回も送るので、警報が出たときと、警報の対象地域が増えたときだけ発火する
+    （P2P地震情報の 556 と同じ。オートメーションのキューをあふれさせない）
+  - 取消は、Wolfx か P2P地震情報のどちらかで警報を受けた地震のものだけ、1回だけ発火する
+  - 同じ地震の警報は **経路ごとに発火する**（P2P地震情報と Wolfx で報の番号が同じとは限らないため）。
+    オートメーションは `issue.eventId` で1回だけ動くようにしてください
+  - heartbeat（約1分ごと）が5分届かなければ接続し直す
 - 556 を受信したら `p2pquake_eew` イベントを発火
   - HA の起動中（オートメーションの準備ができる前）に受信したものは保留し、起動完了の10秒後に発火する（受信から3分以内のもの）
 - 551（地震情報）を受信したら `p2pquake_quake` イベントを発火（HA の起動中に受信したものは発火しない）
 - エンティティ（センサーの状態が変わるのは接続・切断時と速報受信時だけ）
   - `binary_sensor.p2pquake_ws_connected`：接続中か
   - `binary_sensor.p2pquake_ws_rest`：JSON API で緊急地震速報を取得できているか（直近60秒以内に成功していれば on。本番のみ）
+  - `binary_sensor.p2pquake_ws_wolfx_connected`：Wolfx に接続中か（本番で Wolfx をオンにしたときだけ）
   - `sensor.p2pquake_ws_last_eew`：最後に緊急地震速報を受信した時刻と概要（再起動後も保持）
 - 画像（オプション、既定でオン。PNG、1280×800）
   - `image.p2pquake_ws_eew_map`：556 を受信するたびに、地図（対象地域を予想震度で色分け、震源）と文字の画像を作る
@@ -84,10 +96,12 @@ recorder:
 | `_received_at` | HA が受信した時刻（UTC, ISO 8601） |
 | `_message_id` | 情報の識別子（WebSocket では `_id` で届く） |
 | `_endpoint` | `production` または `sandbox` |
-| `_source` | 受信した経路。`ws`（WebSocket）または `rest`（JSON API） |
-| `_p2p_delay` | P2P地震情報が情報を受け付けた時刻（`time`）から HA が受信するまでの秒数（`time` が読めないときは無い） |
+| `_source` | 受信した経路。`ws`（WebSocket）、`rest`（JSON API）または `wolfx`（Wolfx） |
+| `_p2p_delay` | P2P地震情報が情報を受け付けた時刻（`time`）から HA が受信するまでの秒数（`time` が読めないときと Wolfx では無い） |
+| `_issue_delay` | 気象庁の発表時刻（`issue.time`、秒まで）から HA が受信するまでの秒数（経路をまたいで比べられる。読めないときは無い） |
 
 JSON API で届いた情報にも `_id` を付けています（WebSocket と同じ形）。
+Wolfx で届いた情報の `_id` は `wolfx:<EventID>:<Serial>`（取消は末尾に `:cancel`）です。
 同じ地震の古い報が後から届いた場合（経路の違いで順番が入れ替わった場合）、イベントは発火しますが、
 `sensor.p2pquake_ws_last_eew` と画像は新しい報のままにします。
 
@@ -187,7 +201,9 @@ HACS → カスタムリポジトリに `https://github.com/Rito0312/ha-p2pquake
 
 - P2P地震情報の配信は無保証で、サーバーは冗長化されていません。障害中に出た情報は再配信されません。
 - WebSocket は IP アドレスあたり2接続までです。JSON API（`/v2/history`）は60リクエスト/分/IPまでです。
-- WebSocket と JSON API は同じサーバーです。サーバー自体が止まればどちらも届きません。
+- WebSocket と JSON API は同じサーバーです。サーバー自体が止まればどちらも届きません（Wolfx の受信をオンにしていれば、警報は Wolfx から届きます）。
+- Wolfx は気象庁などとは関係のない非公式のプロジェクトです。[利用規約](https://wolfx.jp/en/legal/terms) を確認してから使ってください。
+  緊急地震速報のデータを、第三者が独立に使えるデータ源として再配布するには、運営者の事前の許可が必要です（自分の画面や通知に使うことは対象外）。
 - データ提供: [P2P地震情報](https://www.p2pquake.net/)
 
 ## 開発
@@ -195,7 +211,7 @@ HACS → カスタムリポジトリに `https://github.com/Rito0312/ha-p2pquake
 ```sh
 pip install -r requirements_test.txt
 python -m pytest tests/test_client.py tests/test_fetch_http.py -p no:homeassistant -p no:socket  # 受信部分（ローカルのサーバーを使う）
-python -m pytest tests/test_integration.py tests/test_poller.py tests/test_render.py  # pytest-homeassistant-custom-component が必要
+python -m pytest tests/test_integration.py tests/test_poller.py tests/test_render.py tests/test_wolfx.py  # pytest-homeassistant-custom-component が必要
 ```
 
 2つのテストは別々に実行してください（HA のテスト環境が通信を禁止するため、ローカルのサーバーを使うテストが失敗します）。
