@@ -1194,7 +1194,7 @@ async def test_wolfx_only_warning_can_be_cancelled_after_reload(hass: HomeAssist
 
 
 async def test_late_warning_after_cancel_does_not_restore_sensor(hass: HomeAssistant):
-    """取消の後に別の経路から遅れて届いた警報は、発火はするが最終速報を警報に戻さない."""
+    """取消の後に別の経路から遅れて届いた警報は、発火せず、最終速報も警報に戻さない."""
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_ENDPOINT: ENDPOINT_PRODUCTION})
     entry.add_to_hass(hass)
     events = async_capture_events(hass, EVENT_EEW)
@@ -1212,5 +1212,38 @@ async def test_late_warning_after_cancel_does_not_restore_sensor(hass: HomeAssis
         late = {**EEW, "_id": "p2p-late", "issue": {"eventId": WOLFX_WARN["EventID"], "serial": "1"}}
         entry.runtime_data.client.handle_raw(json.dumps(late))
         await hass.async_block_till_done()
-    assert len(events) == 3
+    # 取り消された地震の警報は発火しない（取消の後に照明が点かない）
+    assert [(e.data["_source"], e.data["cancelled"]) for e in events] == [
+        ("wolfx", False), ("wolfx", True)
+    ]
     assert entry.runtime_data.last_eew["cancelled"] is True
+
+
+async def test_wolfx_age_check_uses_real_clock_wiring(hass: HomeAssistant, caplog):
+    """_too_old を差し替えずに、接続直後の返事の古さの判定と HA の時計の配線を確かめる."""
+    from datetime import timedelta
+
+    from homeassistant.util import dt as dt_util
+
+    from custom_components.p2pquake_ws.poller import JST
+
+    def stamp(seconds_ago: float) -> str:
+        return (dt_util.now(JST) - timedelta(seconds=seconds_ago)).strftime("%Y/%m/%d %H:%M:%S")
+
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_ENDPOINT: ENDPOINT_PRODUCTION})
+    entry.add_to_hass(hass)
+    events = async_capture_events(hass, EVENT_EEW)
+    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        wolfx = entry.runtime_data.wolfx_client
+        wolfx._set_connected(True)
+        # 接続直後の返事が700秒前の報 → 発火しない
+        wolfx.handle_raw(json.dumps({**WOLFX_WARN, "EventID": "old1", "AnnouncedTime": stamp(700)}))
+        # 接続し直した直後の返事が5秒前の報 → 発火する
+        wolfx._set_connected(False)
+        wolfx._set_connected(True)
+        wolfx.handle_raw(json.dumps({**WOLFX_WARN, "EventID": "new1", "AnnouncedTime": stamp(5)}))
+        await hass.async_block_till_done()
+    assert [e.data["issue"]["eventId"] for e in events] == ["new1"]
+    assert "old1 第3報" in caplog.text and "たっているため発火しません" in caplog.text

@@ -182,23 +182,54 @@ def test_training_and_trial_messages_are_marked_as_test():
     assert WolfxConverter().handle(msg(Issue={"Source": "東京", "Status": "試験"}))["test"] is True
     assert WolfxConverter().handle(msg(Issue={"Source": "東京", "Status": "通常"}))["test"] is False
     assert to_p2p(msg(isCancel=True, Issue={"Source": "大阪", "Status": "取り消し"}))["test"] is False
+    assert WolfxConverter().handle(msg(Issue={"Source": "東京", "Status": "訓練"}))["test"] is True
+    # 知らない Status は本物として通す（本物の警報を試験と取り違えないため）
+    assert WolfxConverter().handle(msg(Issue={"Source": "東京", "Status": "参考情報"}))["test"] is False
 
 
-def test_old_reports_are_dropped_when_clock_is_given():
+def test_only_the_reply_right_after_connecting_is_age_checked():
     now = datetime(2025, 1, 1, 12, 0, 10)
     conv = WolfxConverter(now=lambda: now)
-    # 接続直後の問い合わせで、11分前の地震の報が届いた
+    # 接続直後の問い合わせへの返事が、11分前の地震の報だった → 通さない
+    conv.connected()
     assert conv.handle(msg(Serial=1, AnnouncedTime="2025/01/01 11:49:09")) is None
-    # 新しい報は通す（古い報の番号は覚えている）
-    assert conv.handle(msg(Serial=2, AnnouncedTime="2025/01/01 12:00:05")) is not None
+    # その後に届く報は古さを見ない（HA の時計がずれていても本物を捨てない）
+    assert conv.handle(msg(Serial=2, AnnouncedTime="2025/01/01 11:49:30",
+                           WarnArea=BASE["WarnArea"][:1])) is not None
+    # 接続し直した直後の返事でも、新しい報なら通す
+    conv.connected()
+    assert conv.handle(msg(Serial=3, AnnouncedTime="2025/01/01 12:00:05",
+                           WarnArea=BASE["WarnArea"])) is not None
     # 取消は30分まで
-    now = datetime(2025, 1, 1, 12, 20, 0)
-    assert conv.handle(msg(Serial=3, isCancel=True, isWarn=False, WarnArea=[],
-                           AnnouncedTime="2025/01/01 11:59:00")) is not None
-    conv2 = WolfxConverter(now=lambda: datetime(2025, 1, 1, 12, 40, 0) + timedelta(seconds=1))
-    assert conv2.handle(msg(Serial=1, AnnouncedTime="2025/01/01 12:39:00")) is not None
+    conv2 = WolfxConverter(was_warned=lambda eid: True,
+                           now=lambda: datetime(2025, 1, 1, 12, 40, 1))
+    conv2.connected()
     assert conv2.handle(msg(Serial=2, isCancel=True, isWarn=False, WarnArea=[],
                             AnnouncedTime="2025/01/01 12:09:00")) is None
+    conv2.connected()
+    assert conv2.handle(msg(Serial=3, isCancel=True, isWarn=False, WarnArea=[],
+                            AnnouncedTime="2025/01/01 12:11:00")) is not None
+
+
+def test_wolfx_clock_from_heartbeat_wins_over_wrong_local_clock():
+    """HA の時計が11分進んでいても、heartbeat の時刻で判定するので本物を捨てない."""
+    announced = datetime(2025, 1, 1, 12, 0, 10)
+    server_ms = (announced + timedelta(seconds=3)).replace(
+        tzinfo=__import__("datetime").timezone(timedelta(hours=9))).timestamp() * 1000
+    conv = WolfxConverter(now=lambda: announced + timedelta(minutes=11))
+    conv.connected()
+    assert conv.handle({"type": "heartbeat", "ver": 1, "id": "x", "timestamp": server_ms}) is None
+    assert conv.handle(msg(Serial=1)) is not None
+    # 文字列の timestamp も読む。読めない値は無視する
+    conv2 = WolfxConverter(now=lambda: announced + timedelta(minutes=11))
+    conv2.connected()
+    conv2.handle({"type": "pong", "timestamp": str(int(server_ms))})
+    conv2.handle({"type": "heartbeat", "timestamp": "x"})
+    assert conv2.handle(msg(Serial=1)) is not None
+    # Wolfx の時刻が分からなければ HA の時計を使う
+    conv3 = WolfxConverter(now=lambda: announced + timedelta(minutes=11))
+    conv3.connected()
+    assert conv3.handle(msg(Serial=1)) is None
 
 
 def test_old_events_are_forgotten():

@@ -206,7 +206,7 @@ class P2PQuakeClient:
                     self._set_connected(True)
                     if self._hello is not None:
                         try:
-                            await ws.send_str(self._hello)
+                            await asyncio.wait_for(ws.send_str(self._hello), 10)
                         except Exception as err:  # noqa: BLE001 - 受信は続ける（切れていれば受信側で気づく）
                             _LOGGER.debug("%s: 最初の送信に失敗: %r", self._name, err)
                     received = await self._receive_loop(ws)

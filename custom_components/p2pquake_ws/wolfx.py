@@ -15,9 +15,10 @@ from __future__ import annotations
 import logging
 import math
 import re
+import time
 from collections import OrderedDict
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -27,13 +28,15 @@ WOLFX_EEW_URL = "wss://ws-api.wolfx.jp/jma_eew"
 WOLFX_STALL_TIMEOUT = 5 * 60.0
 # 覚えておく地震の数（取消の判定・対象地域の比較・古い報の除外に使う）
 EVENTS_MAX = 50
-# これより前に発表された報は通さない（接続直後に問い合わせた最新の報が古い地震のときなど）
+# 接続直後の問い合わせへの返事（最新の報）が、これより前に発表された報なら通さない。
+# ふだん届く報は、その時点の最新の報なので、古さは見ない（時計のずれで本物を捨てないため）
 WARNING_MAX_AGE = 10 * 60.0
 CANCEL_MAX_AGE = 30 * 60.0
 # 接続直後に送ると、Wolfx が最新の報を1件送ってくる（切断中に出た報を拾うため）
 QUERY_LATEST = "query_jmaeew"
-# Issue.Status がこれ以外（「試験」など）の報は試験として扱う
-NORMAL_STATUSES = ("通常", "取り消し")
+# Issue.Status にこの語を含む報（「訓練」「試験」）は試験として扱う。知らない値は本物として通す
+TEST_STATUS_WORDS = ("訓練", "試験")
+_JST = timezone(timedelta(hours=9))
 
 # P2P地震情報の震度の値（10=震度1 … 70=震度7、-1=不明、99=〇〇以上）
 SCALE_CODES = {
@@ -112,12 +115,28 @@ def _number(value: Any) -> float | None:
 
 
 def _is_test(msg: dict[str, Any]) -> bool:
-    """訓練（isTraining）と、通常・取り消し以外の電文（「試験」など）を試験として扱う."""
+    """訓練（isTraining）と、Issue.Status が訓練・試験の電文を試験として扱う.
+
+    知らない Status は本物として通す（本物の警報を試験と取り違えて捨てるほうが危ないため）。
+    """
     if msg.get("isTraining") is True:
         return True
     issue = msg.get("Issue")
     status = issue.get("Status") if isinstance(issue, dict) else None
-    return isinstance(status, str) and status not in NORMAL_STATUSES
+    return isinstance(status, str) and any(word in status for word in TEST_STATUS_WORDS)
+
+
+def _server_ms(value: Any) -> float | None:
+    """heartbeat・pong の timestamp（UNIX 時刻のミリ秒。数値または文字列）を読む."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    number = _number(value)
+    return number if number is not None and number > 0 else None
 
 
 def _warn_areas(msg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -203,11 +222,28 @@ class WolfxConverter:
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self._was_warned = was_warned
-        # 日本時間の今の時刻（tzinfo なし）。None なら発表時刻の古さを見ない（テスト用）
+        # 日本時間の今の時刻（tzinfo なし）。Wolfx の時刻（heartbeat）が分からないときに使う。
+        # None なら HA の時計は使わない
         self._now = now
+        # 接続した直後か（次に届く jma_eew は問い合わせへの返事なので、古さを確かめる）
+        self._after_connect = False
+        # Wolfx のサーバーの時刻（heartbeat・pong の timestamp）と、それを受けたときの monotonic
+        self._server_time: tuple[float, float] | None = None
         # EventID → {"serial": 最後に見た Serial, "warned": 警報を通した, "areas": 通した警報の地域名,
         #            "done": 取消を通した}
         self._events: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    def connected(self) -> None:
+        """接続するたびに呼ぶ（このあと届く最初の jma_eew の古さを確かめる）."""
+        self._after_connect = True
+
+    def _current_time(self) -> datetime | None:
+        """日本時間の今の時刻。Wolfx の時刻を優先し（HA の時計のずれに左右されない）、無ければ HA の時計."""
+        if self._server_time is not None:
+            server_ms, received = self._server_time
+            seconds = server_ms / 1000 + (time.monotonic() - received)
+            return datetime.fromtimestamp(seconds, _JST).replace(tzinfo=None)
+        return self._now() if self._now is not None else None
 
     def _state(self, event_id: str) -> dict[str, Any]:
         state = self._events.get(event_id)
@@ -222,18 +258,33 @@ class WolfxConverter:
 
     def _too_old(self, msg: dict[str, Any]) -> bool:
         """発表から時間がたちすぎた報か（時刻が読めなければ通す）."""
-        if self._now is None:
-            return False
+        now = self._current_time()
         announced = _parse(msg.get("AnnouncedTime"))
-        if announced is None:
+        if now is None or announced is None:
             return False
         limit = CANCEL_MAX_AGE if msg.get("isCancel") is True else WARNING_MAX_AGE
-        return (self._now() - announced).total_seconds() > limit
+        age = (now - announced).total_seconds()
+        if age > limit:
+            _LOGGER.warning(
+                "Wolfx: 接続直後に届いた報は発表から %.0f 秒たっているため発火しません（%s 第%s報）",
+                age,
+                msg.get("EventID"),
+                msg.get("Serial"),
+            )
+            return True
+        return False
 
     def handle(self, msg: Any) -> dict[str, Any] | None:
         """発火すべき報なら P2P地震情報の 556 の形で返す。それ以外は None."""
-        if not isinstance(msg, dict) or msg.get("type") not in (None, "jma_eew"):
-            return None  # heartbeat・pong など
+        if not isinstance(msg, dict):
+            return None
+        if msg.get("type") in ("heartbeat", "pong"):
+            if (server_ms := _server_ms(msg.get("timestamp"))) is not None:
+                self._server_time = (server_ms, time.monotonic())
+            return None
+        if msg.get("type") not in (None, "jma_eew"):
+            return None
+        after_connect, self._after_connect = self._after_connect, False
         event_id = msg.get("EventID")
         serial = msg.get("Serial")
         if not isinstance(event_id, str) or not event_id:
@@ -245,7 +296,7 @@ class WolfxConverter:
         if last is not None and serial <= last:
             return None  # 同じ報の再送か、古い報が後から届いた
         state["serial"] = serial
-        if self._too_old(msg):
+        if after_connect and self._too_old(msg):
             return None
 
         if msg.get("isCancel") is True:

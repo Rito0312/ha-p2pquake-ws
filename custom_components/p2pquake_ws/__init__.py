@@ -171,8 +171,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
             while len(cancelled) > EEW_SERIALS_MAX:
                 cancelled.pop(next(iter(cancelled)))
         elif event_id and event_id in runtime.eew_cancelled:
-            # 取消の後に、別の経路から遅れて届いた警報（例: Wolfx の取消の後に P2P の警報）
-            stale = True
+            # 取消の後に、別の経路から遅れて届いた警報（例: P2P の取消の後に Wolfx の警報）。
+            # 気象庁は取り消した地震に警報を出し直さないので、発火しない（取消の後に照明が点かないように）
+            _LOGGER.info(
+                "取り消された地震の警報が後から届いたため発火しません（%s、%s）", event_id, source
+            )
+            return
         event_data = _base_event_data(data, source, now)
         if hass.state is CoreState.running:
             _fire(event_data)
@@ -344,11 +348,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
                 if (data := converter.handle(msg)) is not None:
                     ingest.handle(data, SOURCE_WOLFX)
 
+            def _on_wolfx_status(connected: bool) -> None:
+                if connected:
+                    converter.connected()
+                _on_status(connected)
+
             runtime.wolfx_client = P2PQuakeClient(
                 session,
                 WOLFX_EEW_URL,
                 _on_wolfx,
-                _on_status,
+                _on_wolfx_status,
                 stall_timeout=WOLFX_STALL_TIMEOUT,
                 name="Wolfx 緊急地震速報 WebSocket",
                 # 切断中に出た報を拾う（古すぎる報は converter が捨てる）
