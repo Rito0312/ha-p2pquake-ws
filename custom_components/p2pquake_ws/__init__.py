@@ -170,6 +170,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
             cancelled[event_id] = None
             while len(cancelled) > EEW_SERIALS_MAX:
                 cancelled.pop(next(iter(cancelled)))
+            # HA の起動中に保留した、同じ地震の警報は発火しない（取消のほうは保留して後で発火する）
+            runtime.pending[:] = [
+                (at, ev)
+                for at, ev in runtime.pending
+                if ev.get("cancelled") is True
+                or not isinstance(ev.get("issue"), dict)
+                or str(ev["issue"].get("eventId") or "") != event_id
+            ]
         elif event_id and event_id in runtime.eew_cancelled:
             # 取消の後に、別の経路から遅れて届いた警報（例: P2P の取消の後に Wolfx の警報）。
             # 気象庁は取り消した地震に警報を出し直さないので、発火しない（取消の後に照明が点かないように）

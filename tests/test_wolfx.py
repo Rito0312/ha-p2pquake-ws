@@ -237,3 +237,41 @@ def test_old_events_are_forgotten():
     for i in range(EVENTS_MAX + 5):
         assert conv.handle(msg(EventID=f"ev{i}")) is not None
     assert len(conv._events) == EVENTS_MAX
+
+
+def _ms(dt: datetime) -> float:
+    from datetime import timezone
+
+    return dt.replace(tzinfo=timezone(timedelta(hours=9))).timestamp() * 1000
+
+
+def test_malformed_frames_do_not_use_up_the_after_connect_check():
+    """返事より先に形の崩れた通知が届いても、返事（古い報）の古さは確かめる."""
+    now = datetime(2025, 1, 1, 12, 0, 10)
+    conv = WolfxConverter(now=lambda: now)
+    conv.connected()
+    assert conv.handle({"message": "ok"}) is None  # type の無い通知
+    assert conv.handle(msg(Serial="1")) is None  # 形の崩れた jma_eew
+    assert conv.handle(msg(Serial=1, AnnouncedTime="2024/12/30 08:00:00")) is None
+
+
+def test_with_wolfx_clock_every_report_is_age_checked():
+    """Wolfx の時刻が分かっていれば、接続直後でなくても古い報は通さない（返事が遅れて届いた場合など）."""
+    now = datetime(2025, 1, 1, 12, 0, 10)
+    conv = WolfxConverter(now=lambda: now + timedelta(hours=5))  # HA の時計は大きくずれている
+    conv.handle({"type": "heartbeat", "timestamp": _ms(now)})
+    # 新しい報が先に届き（接続直後の印を使う）、その後に古い地震の報が届いた
+    conv.connected()
+    assert conv.handle(msg(EventID="new", Serial=1, AnnouncedTime="2025/01/01 12:00:05")) is not None
+    assert conv.handle(msg(EventID="old", Serial=1, AnnouncedTime="2024/12/31 09:00:00")) is None
+
+
+def test_implausible_wolfx_timestamps_are_ignored():
+    now = datetime(2025, 1, 1, 12, 0, 10)
+    conv = WolfxConverter(now=lambda: now)
+    conv.connected()
+    # 秒で届いた値・小さすぎる値は使わない（1970年として扱うと古い報が通ってしまう）
+    conv.handle({"type": "heartbeat", "timestamp": _ms(now) / 1000})
+    conv.handle({"type": "heartbeat", "timestamp": "1"})
+    assert conv._server_time is None
+    assert conv.handle(msg(Serial=1, AnnouncedTime="2024/12/30 08:00:00")) is None

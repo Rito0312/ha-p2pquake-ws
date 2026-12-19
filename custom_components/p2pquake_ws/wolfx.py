@@ -28,9 +28,14 @@ WOLFX_EEW_URL = "wss://ws-api.wolfx.jp/jma_eew"
 WOLFX_STALL_TIMEOUT = 5 * 60.0
 # 覚えておく地震の数（取消の判定・対象地域の比較・古い報の除外に使う）
 EVENTS_MAX = 50
-# 接続直後の問い合わせへの返事（最新の報）が、これより前に発表された報なら通さない。
-# ふだん届く報は、その時点の最新の報なので、古さは見ない（時計のずれで本物を捨てないため）
+# これより前に発表された報は通さない。Wolfx の時刻（heartbeat）が分かっていればすべての報で、
+# 分からなければ接続直後の問い合わせへの返事だけで見る（HA の時計のずれで本物を捨てないため）
 WARNING_MAX_AGE = 10 * 60.0
+# 捨てた報がこれより古ければ、問い合わせへのふつうの返事（前の地震）とみなしてログを INFO にする
+OLD_REPLY_AGE = 60 * 60.0
+# heartbeat の timestamp として受け付ける範囲（UNIX 時刻のミリ秒。2001年〜2096年）
+SERVER_MS_MIN = 1e12
+SERVER_MS_MAX = 4e12
 CANCEL_MAX_AGE = 30 * 60.0
 # 接続直後に送ると、Wolfx が最新の報を1件送ってくる（切断中に出た報を拾うため）
 QUERY_LATEST = "query_jmaeew"
@@ -136,7 +141,9 @@ def _server_ms(value: Any) -> float | None:
         except ValueError:
             return None
     number = _number(value)
-    return number if number is not None and number > 0 else None
+    if number is None or not SERVER_MS_MIN <= number <= SERVER_MS_MAX:
+        return None  # 秒で届いた・壊れた値は使わない（時刻が1970年などになって古い報が通るのを防ぐ）
+    return number
 
 
 def _warn_areas(msg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -265,8 +272,11 @@ class WolfxConverter:
         limit = CANCEL_MAX_AGE if msg.get("isCancel") is True else WARNING_MAX_AGE
         age = (now - announced).total_seconds()
         if age > limit:
-            _LOGGER.warning(
-                "Wolfx: 接続直後に届いた報は発表から %.0f 秒たっているため発火しません（%s 第%s報）",
+            # 1時間を超えるのは、接続直後の問い合わせへのふつうの返事（前の地震）。それ以外は時計の異常も疑う
+            level = logging.INFO if age > OLD_REPLY_AGE else logging.WARNING
+            _LOGGER.log(
+                level,
+                "Wolfx: 発表から %.0f 秒たった報のため発火しません（%s 第%s報）",
                 age,
                 msg.get("EventID"),
                 msg.get("Serial"),
@@ -282,21 +292,22 @@ class WolfxConverter:
             if (server_ms := _server_ms(msg.get("timestamp"))) is not None:
                 self._server_time = (server_ms, time.monotonic())
             return None
-        if msg.get("type") not in (None, "jma_eew"):
-            return None
-        after_connect, self._after_connect = self._after_connect, False
+        if msg.get("type") != "jma_eew":
+            return None  # type の無い・知らない通知は報として扱わない
         event_id = msg.get("EventID")
         serial = msg.get("Serial")
         if not isinstance(event_id, str) or not event_id:
             return None
         if isinstance(serial, bool) or not isinstance(serial, int):
             return None
+        # 「接続直後」の印は、形の正しい報を受けたときだけ使い切る
+        after_connect, self._after_connect = self._after_connect, False
         state = self._state(event_id)
         last = state["serial"]
         if last is not None and serial <= last:
             return None  # 同じ報の再送か、古い報が後から届いた
         state["serial"] = serial
-        if after_connect and self._too_old(msg):
+        if (after_connect or self._server_time is not None) and self._too_old(msg):
             return None
 
         if msg.get("isCancel") is True:

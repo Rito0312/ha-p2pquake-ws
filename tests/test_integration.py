@@ -1246,4 +1246,26 @@ async def test_wolfx_age_check_uses_real_clock_wiring(hass: HomeAssistant, caplo
         wolfx.handle_raw(json.dumps({**WOLFX_WARN, "EventID": "new1", "AnnouncedTime": stamp(5)}))
         await hass.async_block_till_done()
     assert [e.data["issue"]["eventId"] for e in events] == ["new1"]
-    assert "old1 第3報" in caplog.text and "たっているため発火しません" in caplog.text
+    assert "old1 第3報" in caplog.text and "たった報のため発火しません" in caplog.text
+
+
+async def test_cancel_during_startup_drops_held_warning(hass: HomeAssistant):
+    """HA の起動中に警報と取消を続けて受けたら、保留した警報は発火せず、取消だけを発火する."""
+    from homeassistant.core import CoreState
+
+    hass.set_state(CoreState.starting)
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_ENDPOINT: ENDPOINT_PRODUCTION})
+    entry.add_to_hass(hass)
+    events = async_capture_events(hass, EVENT_EEW)
+    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never), patch(
+        "custom_components.p2pquake_ws.wolfx.WolfxConverter._too_old", return_value=False
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        wolfx = entry.runtime_data.wolfx_client
+        wolfx.handle_raw(json.dumps(WOLFX_WARN))
+        wolfx.handle_raw(json.dumps({**WOLFX_WARN, "Serial": 4, "isCancel": True, "isWarn": False,
+                                     "WarnArea": []}))
+        await hass.async_block_till_done()
+        assert events == []
+        assert [ev["cancelled"] for _, ev in entry.runtime_data.pending] == [True]

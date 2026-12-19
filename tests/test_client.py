@@ -292,7 +292,8 @@ async def test_hello_is_sent_on_every_connect():
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         msg = await ws.receive(timeout=1)
-        received.append(msg.data)
+        if msg.type == aiohttp.WSMsgType.TEXT:  # テストの終わりの切断（CLOSE）は数えない
+            received.append(msg.data)
         await ws.send_str(json.dumps({"type": "pong"}))
         await ws.close()  # 切って、再接続でもう一度送るかを見る
         return ws
