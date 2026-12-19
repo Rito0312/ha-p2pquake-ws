@@ -32,8 +32,8 @@ from homeassistant.util import dt as dt_util
 from . import render
 from .client import Deduplicator, P2PQuakeClient, message_id
 from .ingest import SOURCE_WOLFX, SOURCE_WS, Ingest
-from .poller import RESUME_WITHIN, P2PQuakePoller, parse_time
-from .wolfx import WOLFX_EEW_URL, WOLFX_STALL_TIMEOUT, WolfxConverter
+from .poller import JST, RESUME_WITHIN, P2PQuakePoller, parse_time
+from .wolfx import QUERY_LATEST, WOLFX_EEW_URL, WOLFX_STALL_TIMEOUT, WolfxConverter
 from .const import (
     CODE_EEW,
     CODE_QUAKE,
@@ -68,7 +68,7 @@ IMAGE_ENTITY_KEYS = (("image", "eew_map"), ("image", "quake_map"), ("button", "t
 
 
 # 緊急地震速報の eventId ごとに覚える最大の serial（古い報が後から届いたら画像などを戻さない）
-EEW_SERIALS_MAX = 20
+EEW_SERIALS_MAX = 40  # P2P地震情報と Wolfx で別々に記録するので、地震20件分
 
 
 @dataclass
@@ -79,8 +79,11 @@ class RuntimeData:
     wolfx_client: P2PQuakeClient | None = None
     wolfx_option: bool = DEFAULT_WOLFX  # オプションの設定値
     eew_serials: dict[str, int] = field(default_factory=dict)
+    # 取消を受けた地震の eventId（経路をまたいで、取消の後に届いた警報で画像と最終速報を戻さない）
+    eew_cancelled: dict[str, None] = field(default_factory=dict)
     last_eew_at: datetime | None = None
     last_eew: dict[str, Any] | None = None
+    last_eew_source: str | None = None
     pending: list[tuple[datetime, dict[str, Any]]] = field(default_factory=list)
     image_option: bool = DEFAULT_IMAGE  # オプションの設定値
     image_enabled: bool = DEFAULT_IMAGE  # 実際に画像を作るか（地図などのファイルを読めなければ False）
@@ -159,6 +162,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
             return
         now = dt_util.utcnow()
         stale = _eew_is_stale(data, source)
+        issue = data.get("issue")
+        event_id = str(issue.get("eventId") or "") if isinstance(issue, dict) else ""
+        if event_id and data.get("cancelled") is True:
+            cancelled = runtime.eew_cancelled
+            cancelled.pop(event_id, None)
+            cancelled[event_id] = None
+            while len(cancelled) > EEW_SERIALS_MAX:
+                cancelled.pop(next(iter(cancelled)))
+        elif event_id and event_id in runtime.eew_cancelled:
+            # 取消の後に、別の経路から遅れて届いた警報（例: Wolfx の取消の後に P2P の警報）
+            stale = True
         event_data = _base_event_data(data, source, now)
         if hass.state is CoreState.running:
             _fire(event_data)
@@ -171,6 +185,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
             return
         runtime.last_eew_at = now
         runtime.last_eew = data
+        runtime.last_eew_source = source
         async_dispatcher_send(hass, SIGNAL_UPDATE)
         # 画像はイベントを発火した後で作る（作成に失敗・遅延してもイベントには影響しない）
         _render_eew(data)
@@ -290,6 +305,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
         image_enabled=image_option,
         home_area=str(entry.options.get(CONF_HOME_AREA) or ""),
         eew_serials=eew_serials,
+        eew_cancelled=domain_data.setdefault("eew_cancelled", {}),
     )
     runtime.render_eew = _render_eew
     if endpoint == ENDPOINT_PRODUCTION:
@@ -315,8 +331,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
         )
         if wolfx_option:
             # P2P地震情報（WS・REST）でその地震の警報を受け取っていれば、Wolfx の取消も通す
+            # 警報の記録は P2P地震情報は eventId、Wolfx は wolfx:eventId のキー（_eew_is_stale）
             converter = WolfxConverter(
-                was_warned=lambda event_id: event_id in runtime.eew_serials
+                was_warned=lambda event_id: (
+                    event_id in runtime.eew_serials
+                    or f"{SOURCE_WOLFX}:{event_id}" in runtime.eew_serials
+                ),
+                now=lambda: dt_util.now(JST).replace(tzinfo=None),
             )
 
             def _on_wolfx(msg: dict[str, Any]) -> None:
@@ -330,6 +351,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
                 _on_status,
                 stall_timeout=WOLFX_STALL_TIMEOUT,
                 name="Wolfx 緊急地震速報 WebSocket",
+                # 切断中に出た報を拾う（古すぎる報は converter が捨てる）
+                hello=QUERY_LATEST,
             )
     entry.runtime_data = runtime
 

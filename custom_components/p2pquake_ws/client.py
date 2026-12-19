@@ -88,6 +88,7 @@ class P2PQuakeClient:
         handshake_timeout: float = HANDSHAKE_TIMEOUT,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         name: str = "P2P地震情報 WebSocket",
+        hello: str | None = None,
     ) -> None:
         self._session = session
         self._url = url
@@ -101,6 +102,7 @@ class P2PQuakeClient:
         self._handshake_timeout = handshake_timeout
         self._sleep = sleep
         self._name = name  # ログに出す接続先の名前
+        self._hello = hello  # 接続するたびに最初に送る文字列（Wolfx の最新の報の問い合わせ）
         self._stopped = False
         self.connected = False
         self.connect_count = 0
@@ -202,6 +204,11 @@ class P2PQuakeClient:
                         self._url,
                     )
                     self._set_connected(True)
+                    if self._hello is not None:
+                        try:
+                            await ws.send_str(self._hello)
+                        except Exception as err:  # noqa: BLE001 - 受信は続ける（切れていれば受信側で気づく）
+                            _LOGGER.debug("%s: 最初の送信に失敗: %r", self._name, err)
                     received = await self._receive_loop(ws)
                     stable = received or (
                         loop.time() - connected_at >= self._stable_after

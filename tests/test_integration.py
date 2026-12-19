@@ -1041,11 +1041,14 @@ async def test_wolfx_second_source_fires_p2p_shaped_event(hass: HomeAssistant):
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_ENDPOINT: ENDPOINT_PRODUCTION})
     entry.add_to_hass(hass)
     events = async_capture_events(hass, EVENT_EEW)
-    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never):
+    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never), patch(
+        "custom_components.p2pquake_ws.wolfx.WolfxConverter._too_old", return_value=False
+    ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         wolfx = entry.runtime_data.wolfx_client
         assert wolfx is not None and wolfx._url == WOLFX_EEW_URL
+        assert wolfx._hello == "query_jmaeew"  # 接続するたびに最新の報を問い合わせる
         assert hass.states.get("binary_sensor.p2pquake_ws_wolfx_connected").state == "off"
         wolfx._set_connected(True)
         await hass.async_block_till_done()
@@ -1073,6 +1076,7 @@ async def test_wolfx_second_source_fires_p2p_shaped_event(hass: HomeAssistant):
         assert "_p2p_delay" not in data
         last_eew = hass.states.get("sensor.p2pquake_ws_last_eew")
         assert last_eew.attributes["event_id"] == "20250101120000"
+        assert last_eew.attributes["source"] == "wolfx"
 
         # 同じ地震の P2P地震情報の 556 も、経路が違うので発火する（オートメーション側で1回にまとめる）
         p2p = {**EEW, "_id": "p2p-1", "issue": {"eventId": "20250101120000", "serial": "1"}}
@@ -1092,7 +1096,9 @@ async def test_wolfx_cancel_passes_when_only_p2p_warned(hass: HomeAssistant):
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_ENDPOINT: ENDPOINT_PRODUCTION})
     entry.add_to_hass(hass)
     events = async_capture_events(hass, EVENT_EEW)
-    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never):
+    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never), patch(
+        "custom_components.p2pquake_ws.wolfx.WolfxConverter._too_old", return_value=False
+    ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         cancel = {**WOLFX_WARN, "EventID": EEW["issue"]["eventId"], "Serial": 2,
@@ -1159,3 +1165,52 @@ async def test_unexpected_wolfx_task_exit_marks_disconnected(hass: HomeAssistant
     assert "Wolfx の受信タスクが予期せず終了しました" in caplog.text
     assert entry.runtime_data.wolfx_client.connected is False
     assert entry.runtime_data.client.connected is False
+
+
+async def test_wolfx_only_warning_can_be_cancelled_after_reload(hass: HomeAssistant):
+    """P2P地震情報が止まっていて Wolfx だけで警報を受けた地震の取消は、読み込み直しの後も通す."""
+    from custom_components.p2pquake_ws.const import CONF_IMAGE
+
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_ENDPOINT: ENDPOINT_PRODUCTION})
+    entry.add_to_hass(hass)
+    events = async_capture_events(hass, EVENT_EEW)
+    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never), patch(
+        "custom_components.p2pquake_ws.wolfx.WolfxConverter._too_old", return_value=False
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        entry.runtime_data.wolfx_client.handle_raw(json.dumps(WOLFX_WARN))
+        await hass.async_block_till_done()
+        # オプションの変更で読み込み直す（変換器の記録は消える）
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_ENDPOINT: ENDPOINT_PRODUCTION, CONF_IMAGE: False}
+        )
+        await hass.async_block_till_done()
+        cancel = {**WOLFX_WARN, "Serial": 9, "isCancel": True, "isWarn": False, "WarnArea": []}
+        entry.runtime_data.wolfx_client.handle_raw(json.dumps(cancel))
+        await hass.async_block_till_done()
+    assert [e.data.get("cancelled") for e in events] == [False, True]
+
+
+async def test_late_warning_after_cancel_does_not_restore_sensor(hass: HomeAssistant):
+    """取消の後に別の経路から遅れて届いた警報は、発火はするが最終速報を警報に戻さない."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_ENDPOINT: ENDPOINT_PRODUCTION})
+    entry.add_to_hass(hass)
+    events = async_capture_events(hass, EVENT_EEW)
+    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never), patch(
+        "custom_components.p2pquake_ws.wolfx.WolfxConverter._too_old", return_value=False
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        wolfx = entry.runtime_data.wolfx_client
+        wolfx.handle_raw(json.dumps(WOLFX_WARN))
+        wolfx.handle_raw(json.dumps({**WOLFX_WARN, "Serial": 4, "isCancel": True, "isWarn": False,
+                                     "WarnArea": []}))
+        await hass.async_block_till_done()
+        assert entry.runtime_data.last_eew["cancelled"] is True
+        late = {**EEW, "_id": "p2p-late", "issue": {"eventId": WOLFX_WARN["EventID"], "serial": "1"}}
+        entry.runtime_data.client.handle_raw(json.dumps(late))
+        await hass.async_block_till_done()
+    assert len(events) == 3
+    assert entry.runtime_data.last_eew["cancelled"] is True

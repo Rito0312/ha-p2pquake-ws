@@ -282,3 +282,27 @@ async def test_handshake_rejection_backoff_grows_and_caps():
         await asyncio.wait_for(c.run(), 10)
     for got, expected in zip(waits, [1, 2, 4, 8, 8]):
         assert expected * 0.8 <= got <= expected * 1.2
+
+
+async def test_hello_is_sent_on_every_connect():
+    """hello を指定すると、接続するたびに最初に送る（Wolfx の最新の報の問い合わせ）."""
+    received = []
+
+    async def handler(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        msg = await ws.receive(timeout=1)
+        received.append(msg.data)
+        await ws.send_str(json.dumps({"type": "pong"}))
+        await ws.close()  # 切って、再接続でもう一度送るかを見る
+        return ws
+
+    runner, url = await start_server(handler)
+    async with aiohttp.ClientSession() as session:
+        c = client_mod.P2PQuakeClient(
+            session, url, lambda m: None, sleep=quick_sleep, hello="query_jmaeew", name="テスト"
+        )
+        await run_for(c, 0.4)
+    await runner.cleanup()
+    assert len(received) >= 2
+    assert set(received) == {"query_jmaeew"}

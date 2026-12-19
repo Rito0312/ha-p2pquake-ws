@@ -13,6 +13,7 @@ true なので、そのまま全部を発火するとオートメーション（
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections import OrderedDict
 from collections.abc import Callable
@@ -26,6 +27,13 @@ WOLFX_EEW_URL = "wss://ws-api.wolfx.jp/jma_eew"
 WOLFX_STALL_TIMEOUT = 5 * 60.0
 # 覚えておく地震の数（取消の判定・対象地域の比較・古い報の除外に使う）
 EVENTS_MAX = 50
+# これより前に発表された報は通さない（接続直後に問い合わせた最新の報が古い地震のときなど）
+WARNING_MAX_AGE = 10 * 60.0
+CANCEL_MAX_AGE = 30 * 60.0
+# 接続直後に送ると、Wolfx が最新の報を1件送ってくる（切断中に出た報を拾うため）
+QUERY_LATEST = "query_jmaeew"
+# Issue.Status がこれ以外（「試験」など）の報は試験として扱う
+NORMAL_STATUSES = ("通常", "取り消し")
 
 # P2P地震情報の震度の値（10=震度1 … 70=震度7、-1=不明、99=〇〇以上）
 SCALE_CODES = {
@@ -99,7 +107,17 @@ def _arrival_time(hhmmss: Any, announced: datetime | None) -> str | None:
 def _number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _is_test(msg: dict[str, Any]) -> bool:
+    """訓練（isTraining）と、通常・取り消し以外の電文（「試験」など）を試験として扱う."""
+    if msg.get("isTraining") is True:
+        return True
+    issue = msg.get("Issue")
+    status = issue.get("Status") if isinstance(issue, dict) else None
+    return isinstance(status, str) and status not in NORMAL_STATUSES
 
 
 def _warn_areas(msg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -113,15 +131,18 @@ def _warn_areas(msg: dict[str, Any]) -> list[dict[str, Any]]:
         name = item.get("Chiiki")
         if not isinstance(name, str) or not name:
             continue
+        kind = _kind_code(item.get("Arrive"))
         area: dict[str, Any] = {
             "pref": "",
             "name": name,
             # Wolfx は Shindo1 が上限、Shindo2 が下限（公式の説明）
             "scaleFrom": scale_code(item.get("Shindo2")),
             "scaleTo": scale_code(item.get("Shindo1")),
-            "kindCode": _kind_code(item.get("Arrive")),
+            "kindCode": kind,
         }
-        if (arrival := _arrival_time(item.get("Time"), announced)) is not None:
+        # PLUM 法の地域の Time は「その震度を最初に予測した時刻」で、揺れの到達時刻ではない。
+        # P2P地震情報の 556 も PLUM 法の地域には到達時刻を付けないので、付けない
+        if kind != KIND_PLUM and (arrival := _arrival_time(item.get("Time"), announced)) is not None:
             area["arrivalTime"] = arrival
         areas.append(area)
     return areas
@@ -136,6 +157,9 @@ def to_p2p(msg: dict[str, Any], areas: list[dict[str, Any]] | None = None) -> di
     if magnitude is None:
         magnitude = _number(msg.get("Magunitude"))
     depth = _number(msg.get("Depth"))
+    if msg.get("isAssumption") is True:
+        # 仮定震源（PLUM 法・レベル法）の M1.0・深さ10km は測った値ではない（Wolfx の説明）
+        magnitude = depth = None
     hypocenter: dict[str, Any] = {
         "name": str(msg.get("Hypocenter") or ""),
         "reduceName": str(msg.get("Hypocenter") or ""),
@@ -150,7 +174,7 @@ def to_p2p(msg: dict[str, Any], areas: list[dict[str, Any]] | None = None) -> di
         "code": 556,
         "_id": f"wolfx:{event_id}:{serial}{suffix}",
         "cancelled": cancelled,
-        "test": msg.get("isTraining") is True,
+        "test": _is_test(msg),
         "earthquake": {
             "originTime": str(msg.get("OriginTime") or ""),
             "arrivalTime": str(msg.get("OriginTime") or ""),
@@ -173,8 +197,14 @@ class WolfxConverter:
     取消を通すかどうかの判定に使う（警報を出していない地震の取消は通さない）。
     """
 
-    def __init__(self, was_warned: Callable[[str], bool] | None = None) -> None:
+    def __init__(
+        self,
+        was_warned: Callable[[str], bool] | None = None,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
         self._was_warned = was_warned
+        # 日本時間の今の時刻（tzinfo なし）。None なら発表時刻の古さを見ない（テスト用）
+        self._now = now
         # EventID → {"serial": 最後に見た Serial, "warned": 警報を通した, "areas": 通した警報の地域名,
         #            "done": 取消を通した}
         self._events: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -189,6 +219,16 @@ class WolfxConverter:
         else:
             self._events.move_to_end(event_id)
         return state
+
+    def _too_old(self, msg: dict[str, Any]) -> bool:
+        """発表から時間がたちすぎた報か（時刻が読めなければ通す）."""
+        if self._now is None:
+            return False
+        announced = _parse(msg.get("AnnouncedTime"))
+        if announced is None:
+            return False
+        limit = CANCEL_MAX_AGE if msg.get("isCancel") is True else WARNING_MAX_AGE
+        return (self._now() - announced).total_seconds() > limit
 
     def handle(self, msg: Any) -> dict[str, Any] | None:
         """発火すべき報なら P2P地震情報の 556 の形で返す。それ以外は None."""
@@ -205,6 +245,8 @@ class WolfxConverter:
         if last is not None and serial <= last:
             return None  # 同じ報の再送か、古い報が後から届いた
         state["serial"] = serial
+        if self._too_old(msg):
+            return None
 
         if msg.get("isCancel") is True:
             warned = state["warned"] or (

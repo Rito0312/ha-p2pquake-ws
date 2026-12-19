@@ -3,6 +3,7 @@
 テストのデータは Wolfx の仕様（https://wolfx.jp/en/docs/open-api/）の項目に合わせて作った架空のもの。
 """
 import copy
+from datetime import datetime, timedelta
 
 from custom_components.p2pquake_ws.wolfx import (
     EVENTS_MAX,
@@ -88,14 +89,23 @@ def test_warning_is_converted_like_p2p_556():
     assert "arrivalTime" not in oita  # "//////" は時刻なし
     assert (kochi["scaleFrom"], kochi["scaleTo"]) == (-1, 60)
     assert kochi["kindCode"] == "19"
+    # PLUM 法の地域の Time は予測した時刻で、到達時刻ではないので付けない
+    assert "arrivalTime" not in kochi
 
 
 def test_unknown_values_and_assumed_hypocenter():
-    data = to_p2p(msg(Magnitude=0, Magunitude=0, Depth=0, isAssumption=True))
-    hypo = data["earthquake"]["hypocenter"]
+    hypo = to_p2p(msg(Magnitude=0, Magunitude=0, Depth=0))["earthquake"]["hypocenter"]
     assert hypo["magnitude"] == -1
     assert hypo["depth"] == -1
+    # 仮定震源の M1.0・深さ10km は測った値ではないので不明にする
+    data = to_p2p(msg(Magnitude=1.0, Magunitude=1.0, Depth=10, isAssumption=True))
+    hypo = data["earthquake"]["hypocenter"]
+    assert (hypo["magnitude"], hypo["depth"]) == (-1, -1)
     assert data["earthquake"]["condition"] == "仮定震源要素"
+    # 有限でない数は読めないものとして扱う（例外にしない）
+    hypo = to_p2p(msg(Magnitude=float("inf"), Depth=float("inf"),
+                      Latitude=float("nan")))["earthquake"]["hypocenter"]
+    assert (hypo["magnitude"], hypo["depth"], hypo["latitude"]) == (6.4, -1, None)
     # Magnitude が無ければ旧名の Magunitude を使う
     m = msg()
     del m["Magnitude"]
@@ -167,8 +177,28 @@ def test_warning_without_areas_is_passed_once():
     assert conv.handle(msg(Serial=2, WarnArea=[])) is None
 
 
-def test_training_is_marked_as_test():
+def test_training_and_trial_messages_are_marked_as_test():
     assert WolfxConverter().handle(msg(isTraining=True))["test"] is True
+    assert WolfxConverter().handle(msg(Issue={"Source": "東京", "Status": "試験"}))["test"] is True
+    assert WolfxConverter().handle(msg(Issue={"Source": "東京", "Status": "通常"}))["test"] is False
+    assert to_p2p(msg(isCancel=True, Issue={"Source": "大阪", "Status": "取り消し"}))["test"] is False
+
+
+def test_old_reports_are_dropped_when_clock_is_given():
+    now = datetime(2025, 1, 1, 12, 0, 10)
+    conv = WolfxConverter(now=lambda: now)
+    # 接続直後の問い合わせで、11分前の地震の報が届いた
+    assert conv.handle(msg(Serial=1, AnnouncedTime="2025/01/01 11:49:09")) is None
+    # 新しい報は通す（古い報の番号は覚えている）
+    assert conv.handle(msg(Serial=2, AnnouncedTime="2025/01/01 12:00:05")) is not None
+    # 取消は30分まで
+    now = datetime(2025, 1, 1, 12, 20, 0)
+    assert conv.handle(msg(Serial=3, isCancel=True, isWarn=False, WarnArea=[],
+                           AnnouncedTime="2025/01/01 11:59:00")) is not None
+    conv2 = WolfxConverter(now=lambda: datetime(2025, 1, 1, 12, 40, 0) + timedelta(seconds=1))
+    assert conv2.handle(msg(Serial=1, AnnouncedTime="2025/01/01 12:39:00")) is not None
+    assert conv2.handle(msg(Serial=2, isCancel=True, isWarn=False, WarnArea=[],
+                            AnnouncedTime="2025/01/01 12:09:00")) is None
 
 
 def test_old_events_are_forgotten():
