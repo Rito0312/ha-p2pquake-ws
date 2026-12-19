@@ -275,3 +275,17 @@ def test_implausible_wolfx_timestamps_are_ignored():
     conv.handle({"type": "heartbeat", "timestamp": "1"})
     assert conv._server_time is None
     assert conv.handle(msg(Serial=1, AnnouncedTime="2024/12/30 08:00:00")) is None
+
+
+def test_report_is_kept_if_either_clock_says_it_is_fresh():
+    """接続直後の返事以外は、Wolfx の時刻と HA の時計の両方で古いときだけ捨てる."""
+    now = datetime(2025, 1, 1, 12, 0, 10)
+    # Wolfx の時刻が11分進んでいても、HA の時計で新しければ通す
+    conv = WolfxConverter(now=lambda: now)
+    conv.handle({"type": "heartbeat", "timestamp": _ms(now + timedelta(minutes=11))})
+    assert conv.handle(msg(Serial=1, AnnouncedTime="2025/01/01 12:00:05")) is not None
+    # 両方で古ければ捨てる
+    assert conv.handle(msg(EventID="old", Serial=1, AnnouncedTime="2024/12/31 09:00:00")) is None
+    # 接続直後の返事は、Wolfx の時刻だけで判定する（返事は前の地震のことが多いため）
+    conv.connected()
+    assert conv.handle(msg(EventID="e2", Serial=1, AnnouncedTime="2025/01/01 12:00:00")) is None

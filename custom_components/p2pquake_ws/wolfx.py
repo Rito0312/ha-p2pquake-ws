@@ -263,14 +263,25 @@ class WolfxConverter:
             self._events.move_to_end(event_id)
         return state
 
-    def _too_old(self, msg: dict[str, Any]) -> bool:
-        """発表から時間がたちすぎた報か（時刻が読めなければ通す）."""
+    def _too_old(self, msg: dict[str, Any], after_connect: bool = True) -> bool:
+        """発表から時間がたちすぎた報か（時刻が読めなければ通す）.
+
+        接続直後の返事以外は、Wolfx の時刻と HA の時計の **両方** で古いときだけ捨てる
+        （どちらかの時計が狂っていても、いま出た本物の警報を捨てないため）。
+        """
         now = self._current_time()
         announced = _parse(msg.get("AnnouncedTime"))
         if now is None or announced is None:
             return False
         limit = CANCEL_MAX_AGE if msg.get("isCancel") is True else WARNING_MAX_AGE
         age = (now - announced).total_seconds()
+        if (
+            not after_connect
+            and age > limit
+            and self._now is not None
+            and (self._now() - announced).total_seconds() <= limit
+        ):
+            return False
         if age > limit:
             # 1時間を超えるのは、接続直後の問い合わせへのふつうの返事（前の地震）。それ以外は時計の異常も疑う
             level = logging.INFO if age > OLD_REPLY_AGE else logging.WARNING
@@ -307,7 +318,7 @@ class WolfxConverter:
         if last is not None and serial <= last:
             return None  # 同じ報の再送か、古い報が後から届いた
         state["serial"] = serial
-        if (after_connect or self._server_time is not None) and self._too_old(msg):
+        if (after_connect or self._server_time is not None) and self._too_old(msg, after_connect):
             return None
 
         if msg.get("isCancel") is True:
