@@ -134,7 +134,7 @@ def _mapping(value: Any) -> dict[str, Any]:
 def _int(value: Any, default: int = -1) -> int:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -605,19 +605,29 @@ def render_quake(data: dict[str, Any], home_area: str = "") -> bytes:
 
     x, max_w = PANEL_X, WIDTH - PANEL_X - 28
     y = HEADER_H + 26
+    origin = _hhmm(quake.get("time"))
     max_scale = _int(quake.get("maxScale"))
     if max_scale == 46:
         max_scale = 45
     if max_scale in SCALE_LABEL and max_scale > 0:
-        draw.text((x, y), "最大震度", font=_font(36, "Bold"), fill=C_TEXT)
-        y += 58
+        # 最大震度と発生時刻を並べる（発生時刻が読めないときは、最大震度だけを横いっぱいに出す）
+        half = (max_w - 16) // 2 if origin else max_w
+        draw.text((x, y), "最大震度", font=_font(32, "Bold"), fill=C_TEXT)
         color = _observed_color(max_scale)
-        draw.rounded_rectangle([x, y, x + max_w, y + 130], radius=18, fill=color, outline="#888888")
-        draw.text((x + 26, y + 65), "震度", font=_font(48, "Bold"), fill=_text_color_on(color), anchor="lm")
         label = SCALE_LABEL[max_scale]
-        draw.text((x + max_w - 26, y + 68), label, font=_fit_font(draw, label, max_w - 180, 110, 60, "Black"),
-                  fill=_text_color_on(color), anchor="rm")
-        y += 146
+        draw.rounded_rectangle([x, y + 54, x + half, y + 184], radius=18, fill=color, outline="#888888")
+        draw.text((x + half / 2, y + 121), label, font=_fit_font(draw, label, half - 24, 104, 60, "Black"),
+                  fill=_text_color_on(color), anchor="mm")
+        if origin:
+            x2 = x + half + 16
+            draw.text((x2, y), "発生時刻", font=_font(32, "Bold"), fill=C_TEXT)
+            draw.rounded_rectangle([x2, y + 54, x + max_w, y + 184], radius=18, fill="#ffffff", outline="#888888", width=2)
+            draw.text(((x2 + x + max_w) / 2, y + 119), origin, font=_font(72, "Bold"), fill=C_TEXT, anchor="mm")
+        y += 200
+    elif origin:
+        draw.text((x, y + 38), "発生時刻", font=_font(36, "Bold"), fill=C_TEXT, anchor="lm")
+        draw.text((x + max_w, y + 38), origin, font=_font(72, "Bold"), fill=C_TEXT, anchor="rm")
+        y += 92
     else:
         draw.text((x, y), "震源に関する情報" if hypo else "地震情報", font=_font(36, "Bold"), fill=C_TEXT)
         y += 58
@@ -665,7 +675,8 @@ def render_quake(data: dict[str, Any], home_area: str = "") -> bytes:
             draw.text((x, y), line, font=t_font, fill=tsunami[1])
             y += 32
 
-    _draw_hypocenter(draw, x, max(y + 10, hypo_top), max_w, hypo, _hhmm(quake.get("time")), epicenter_on_map)
+    # 発生時刻は上に大きく出しているので、震源の欄には出さない
+    _draw_hypocenter(draw, x, max(y + 10, hypo_top), max_w, hypo, "", epicenter_on_map)
     _footer_credit(draw)
     return _to_png(img)
 

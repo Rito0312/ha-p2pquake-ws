@@ -136,6 +136,7 @@ def test_render_quake(home):
     {"earthquake": {"maxScale": 30, "hypocenter": {"latitude": -200, "longitude": -200}},
      "points": [{"addr": "東京都２３区", "isArea": True, "scale": 30}], "issue": {"type": "ScalePrompt", "correct": "ScaleOnly"}},
     {"earthquake": "x", "points": [None, 1, {"addr": None}], "issue": [], "test": True},
+    {"earthquake": {"maxScale": float("inf"), "hypocenter": {"name": "x", "depth": float("inf"), "magnitude": 5}}},
     {"points": [{"addr": f"横浜中区{i}", "isArea": False, "scale": 10} for i in range(3)]
      + [{"addr": n, "isArea": True, "scale": 70} for n in list(render._areas())[:40]]},
 ])
@@ -188,6 +189,38 @@ def test_render_quake_tsunami_and_long_name(tsunami):
     data["earthquake"]["domesticTsunami"] = tsunami
     data["earthquake"]["hypocenter"]["name"] = "とても長い震央地名の例としての南太平洋の海域"
     assert _size(render.render_quake(data, "神奈川県東部")) == (render.WIDTH, render.HEIGHT)
+
+
+def _drawn_texts(monkeypatch, data):
+    """画像に描いた文字と、そのフォントの大きさ."""
+    from PIL import ImageDraw
+    out = []
+    original = ImageDraw.ImageDraw.text
+
+    def spy(self, xy, text, *args, **kwargs):
+        out.append((text, getattr(kwargs.get("font"), "size", None)))
+        return original(self, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", spy)
+    assert _size(render.render_quake(data, "大阪府北部")) == (render.WIDTH, render.HEIGHT)
+    return out
+
+
+@pytest.mark.parametrize("max_scale", [10, 45, 46, 55, 70, -1])
+def test_render_quake_shows_origin_time_large_and_once(monkeypatch, max_scale):
+    data = copy.deepcopy(QUAKE)
+    data["earthquake"].update(time="2026/11/01 21:34:00", maxScale=max_scale)
+    texts = _drawn_texts(monkeypatch, data)
+    assert [t for t in texts if "21:34" in t[0]] == [("21:34", 72)]
+
+
+@pytest.mark.parametrize("time", [None, "", "x", 5])
+@pytest.mark.parametrize("max_scale", [30, -1])
+def test_render_quake_without_origin_time(monkeypatch, time, max_scale):
+    data = copy.deepcopy(QUAKE)
+    data["earthquake"].update(time=time, maxScale=max_scale)
+    texts = [t for t, _ in _drawn_texts(monkeypatch, data)]
+    assert "発生時刻" not in texts
 
 
 def test_hypocenter_fits_above_credit():
