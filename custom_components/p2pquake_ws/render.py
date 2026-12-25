@@ -35,6 +35,7 @@ HEADER_H = 104
 MAP_BOX = (0, HEADER_H, 770, HEIGHT)  # 地図を描く範囲（左, 上, 右, 下）
 PANEL_X = 790
 PANEL_W = WIDTH - PANEL_X - 28  # 右側の欄の幅
+QUAKE_BOTTOM = 734  # 地震情報の欄の下端。TECHO5 は画像の下端（約62px）に「閉じる・残り時間」の帯を重ねる
 
 # 本州〜九州・北海道（沖縄・奄美は左上に別枠。小笠原は描かない）
 MAIN_EXTENT = (128.4, 146.2, 30.2, 45.7)  # 経度の最小・最大、緯度の最小・最大
@@ -344,7 +345,7 @@ def _draw_map(img: Image.Image, fills: dict[str, str], names: list[str],
 
 
 def _hypo_lines(draw: ImageDraw.ImageDraw, hypo: dict[str, Any], max_w: int) -> list[str]:
-    name = str(hypo.get("name") or "").strip() or "震源不明"
+    name = " ".join(str(hypo.get("name") or "").split("\n")).strip() or "震源不明"  # 改行があると幅を測れない
     return _wrap(draw, name, _font(36, "Bold"), max_w)[:2]
 
 
@@ -381,6 +382,37 @@ def _draw_hypocenter(draw: ImageDraw.ImageDraw, x: int, y: int, max_w: int,
         draw.text((x, y), detail, font=_font(28), fill=C_TEXT)
         y += 40
     return y
+
+
+def _quake_hypocenter_height(draw: ImageDraw.ImageDraw, hypo: dict[str, Any], max_w: int) -> int:
+    """地震情報の震源の欄の高さ（区切り線から震源名まで）."""
+    return 52 + 48 * len(_hypo_lines(draw, hypo, max_w))
+
+
+def _draw_quake_hypocenter(draw: ImageDraw.ImageDraw, x: int, y: int, max_w: int, hypo: dict[str, Any], on_map: bool) -> None:
+    """地震情報の震源の欄。M・深さは見出しの右に置く（下に置くと、画面付き端末が画像の下端に重ねる帯に隠れる）.
+
+    発生時刻は上に大きく出しているので、ここには出さない。
+    """
+    draw.line([(x, y), (x + max_w, y)], fill="#dddddd", width=2)
+    base = y + 46
+    mag = _float(hypo.get("magnitude"))
+    depth = _int(hypo.get("depth"), -1)
+    detail = "　".join(t for t in (
+        f"M{mag:g}" if mag is not None and 0 <= mag <= 12 else "",
+        ("深さごく浅い" if depth == 0 else f"深さ{depth}km") if 0 <= depth <= 1000 else "",
+    ) if t)  # ありえない値は出さない（長い文字が見出しに重ならないように）
+    detail_w = 0
+    if detail:
+        font = _fit_font(draw, detail, max_w - 80, 28, 16, "Regular")
+        detail_w = int(draw.textlength(detail, font=font)) + 12
+        draw.text((x + max_w, base), detail, font=font, fill=C_TEXT, anchor="rs")
+    label = "震源" + ("" if on_map else "（地図の範囲外）")
+    draw.text((x, base), label, font=_fit_font(draw, label, max_w - detail_w, 24, 16, "Regular"), fill=C_SUB, anchor="ls")
+    y += 52
+    for line in _hypo_lines(draw, hypo, max_w):
+        draw.text((x, y), line, font=_font(36, "Bold"), fill=C_TEXT)
+        y += 48
 
 
 def render_cancel(data: dict[str, Any]) -> bytes:
@@ -650,10 +682,10 @@ def render_quake(data: dict[str, Any], home_area: str = "") -> bytes:
             draw.text((x, y), f"{short}：震度1以上の観測なし", font=_fit_font(draw, f"{short}：震度1以上の観測なし", max_w, 30, 22, "Medium"), fill=C_SUB)
         y += 56
 
-    # 震度の大きい区域（自宅の地域は上で出しているので除く）。震源の欄（下から約180px）に重ならない数だけ
+    # 震度の大きい区域（自宅の地域は上で出しているので除く）。震源の欄に重ならない数だけ
     t_font = _font(24, "Medium")
     t_lines = _wrap(draw, tsunami[0], t_font, max_w)[:2] if tsunami else []
-    hypo_top = HEIGHT - 42 - hypocenter_height(draw, hypo, max_w)
+    hypo_top = QUAKE_BOTTOM - _quake_hypocenter_height(draw, hypo, max_w)
     ranked = sorted(((n, v) for n, v in scales.items() if n != home_area), key=lambda t: -t[1])
     room = hypo_top - 10 - y - 6 - 32 * len(t_lines)
     rows = max(0, min(len(ranked), room // 40))
@@ -675,8 +707,7 @@ def render_quake(data: dict[str, Any], home_area: str = "") -> bytes:
             draw.text((x, y), line, font=t_font, fill=tsunami[1])
             y += 32
 
-    # 発生時刻は上に大きく出しているので、震源の欄には出さない
-    _draw_hypocenter(draw, x, max(y + 10, hypo_top), max_w, hypo, "", epicenter_on_map)
+    _draw_quake_hypocenter(draw, x, max(y + 10, hypo_top), max_w, hypo, epicenter_on_map)
     _footer_credit(draw)
     return _to_png(img)
 

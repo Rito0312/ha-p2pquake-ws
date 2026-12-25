@@ -223,6 +223,57 @@ def test_render_quake_without_origin_time(monkeypatch, time, max_scale):
     assert "発生時刻" not in texts
 
 
+@pytest.mark.parametrize("name", ["東京湾", "", "とても長い震央地名の例としての南太平洋の海域"])
+@pytest.mark.parametrize("tsunami", ["None", "NonEffective", "Warning"])
+@pytest.mark.parametrize("max_scale", [30, 55, -1])
+@pytest.mark.parametrize("lat", [35.5, -20.0])
+def test_render_quake_keeps_bottom_clear_and_texts_apart(monkeypatch, name, tsunami, max_scale, lat):
+    """TECHO5 の帯が重なる下端には出典だけを置き、右側の文字どうしが重ならない."""
+    from PIL import ImageDraw
+    data = {
+        "issue": {"type": "DetailScale", "time": "2026/11/01 21:38:00"},
+        "earthquake": {"time": "2026/11/01 21:34:00", "maxScale": max_scale, "domesticTsunami": tsunami,
+                       "hypocenter": {"name": name, "latitude": lat, "longitude": 139.8, "depth": 100, "magnitude": 4.3}},
+        "points": [] if max_scale < 0 else [{"addr": n, "isArea": True, "scale": 20} for n in list(render._areas())[:40]],
+    }
+    boxes = []
+    original = ImageDraw.ImageDraw.text
+
+    def spy(self, xy, text, *args, **kwargs):
+        if self.im.size == (render.WIDTH, render.HEIGHT) and xy[0] >= render.PANEL_X and xy[1] > render.HEADER_H:
+            boxes.append((text, self.textbbox(xy, text, font=kwargs.get("font"), anchor=kwargs.get("anchor"))))
+        return original(self, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", spy)
+    render.render_quake(data, "大阪府北部")
+    boxes = [(t, b) for t, b in boxes if not t.startswith("出典")]
+    assert any(t.startswith("M4.3") and "深さ100km" in t for t, _ in boxes)
+    for i, (text, a) in enumerate(boxes):
+        assert a[3] <= render.HEIGHT - 62 and a[2] <= render.WIDTH - 20, (text, a)
+        for other, b in boxes[i + 1:]:
+            assert a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1], (text, a, other, b)
+
+
+@pytest.mark.parametrize("magnitude,depth,expected", [
+    (4.3, 0, "M4.3　深さごく浅い"), (4.3, -1, "M4.3"), (-1, 50, "深さ50km"),
+    (float("inf"), 10**40, None), (1e300, 1e300, None), (None, None, None),
+])
+def test_render_quake_hypocenter_detail(monkeypatch, magnitude, depth, expected):
+    data = copy.deepcopy(QUAKE)
+    data["earthquake"]["hypocenter"].update(magnitude=magnitude, depth=depth)
+    details = [t for t, _ in _drawn_texts(monkeypatch, data) if t.startswith(("M", "深さ"))]
+    assert details == ([expected] if expected else [])
+
+
+def test_newline_in_hypocenter_name():
+    data = copy.deepcopy(QUAKE)
+    data["earthquake"]["hypocenter"]["name"] = "東京\n湾"
+    assert _size(render.render_quake(data, "")) == (render.WIDTH, render.HEIGHT)
+    eew = copy.deepcopy(EEW)
+    eew["earthquake"]["hypocenter"]["name"] = "東京\n湾"
+    assert _size(render.render(eew, "")) == (render.WIDTH, render.HEIGHT)
+
+
 def test_hypocenter_fits_above_credit():
     from PIL import Image as _I, ImageDraw as _D
     draw = _D.Draw(_I.new("RGB", (10, 10)))
