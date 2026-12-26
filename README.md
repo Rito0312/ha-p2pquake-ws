@@ -205,7 +205,7 @@ actions:
 
 ## インストール
 
-Home Assistant 2025.2 以降が必要です。
+Home Assistant 2025.3 以降が必要です。
 
 HACS → カスタムリポジトリに `https://github.com/Rito0312/ha-p2pquake-ws`（カテゴリ: Integration）を追加 → ダウンロード → HA を再起動 →
 設定 → デバイスとサービス → 統合を追加 →「P2P地震情報 WebSocket」。
