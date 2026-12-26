@@ -1328,3 +1328,17 @@ async def test_no_repair_issue_while_rest_works(hass: HomeAssistant, freezer):
             await _minutes(hass, freezer, 1)
         assert not _no_route_issue(hass)
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_last_eew_shows_how_late_it_was(hass: HomeAssistant, freezer):
+    """最後の緊急地震速報のセンサーで、発表から受信まで何秒かかったか分かる."""
+    freezer.move_to("2026-10-16T03:40:10+00:00")  # 日本時間 12:40:10
+    entry = _entry(hass)
+    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        data = {**EEW, "issue": {**EEW["issue"], "time": "2026/10/16 12:38:10"}}
+        entry.runtime_data.client.handle_raw(json.dumps(data))
+        await hass.async_block_till_done()
+        assert hass.states.get("sensor.p2pquake_ws_last_eew").attributes["issue_delay"] == 120.0
+        assert await hass.config_entries.async_unload(entry.entry_id)

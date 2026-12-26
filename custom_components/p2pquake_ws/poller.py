@@ -298,6 +298,14 @@ class P2PQuakePoller:
                 # WS で新しい報を表示した後に、取りこぼしていた古い報を出さない（表示が古い報に戻る）
                 fire = False
             if not fire:
+                if code == 556 and age > MAX_AGE[556] and (when >= self._setup_at or in_gap):
+                    # 動いている間に出たのに、どの経路でも間に合わなかった速報。発火しないので、ログで分かるようにする
+                    _LOGGER.warning(
+                        "%.0f 秒前に出た緊急地震速報を今見つけましたが、古いため発火しません"
+                        "（受信が止まっていた可能性があります）: %s",
+                        age,
+                        item.get("id"),
+                    )
                 self._skip(item)
                 continue
             data = dict(item)

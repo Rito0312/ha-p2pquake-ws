@@ -88,6 +88,7 @@ class RuntimeData:
     last_eew_at: datetime | None = None
     last_eew: dict[str, Any] | None = None
     last_eew_source: str | None = None
+    last_eew_delay: float | None = None  # 気象庁の発表から受信までの秒数
     pending: list[tuple[datetime, dict[str, Any]]] = field(default_factory=list)
     image_option: bool = DEFAULT_IMAGE  # オプションの設定値
     image_enabled: bool = DEFAULT_IMAGE  # 実際に画像を作るか（地図などのファイルを読めなければ False）
@@ -202,6 +203,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
         runtime.last_eew_at = now
         runtime.last_eew = data
         runtime.last_eew_source = source
+        runtime.last_eew_delay = event_data.get("_issue_delay")
         async_dispatcher_send(hass, SIGNAL_UPDATE)
         # 画像はイベントを発火した後で作る（作成に失敗・遅延してもイベントには影響しない）
         _render_eew(data)

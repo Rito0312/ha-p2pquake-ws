@@ -482,3 +482,15 @@ def test_older_quake_is_not_shown_after_newer_one():
     p.note_quake(quake("q2", SETUP + timedelta(minutes=5)))  # WS で新しい報を表示済み
     p.process(551, [quake("q3", SETUP + timedelta(minutes=8)), quake("q1", SETUP + timedelta(minutes=3))])
     assert rec.got == [("q3", "rest")]
+
+
+def test_eew_that_is_too_old_is_logged(caplog):
+    """受信が止まっていた間に出た緊急地震速報は、発火しなくてもログで分かる（1件につき1回）."""
+    now = SETUP + timedelta(minutes=40)
+    p, rec, _ = make(now)
+    items = [eew("missed", now - timedelta(seconds=700)), eew("before", SETUP - timedelta(hours=1))]
+    p.process(556, items)
+    p.process(556, items)
+    assert rec.got == []
+    warned = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warned) == 1 and "700 秒" in warned[0]  # setup より前のもの（起動のたびに見る過去の履歴）は出さない

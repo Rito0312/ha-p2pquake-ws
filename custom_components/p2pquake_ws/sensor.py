@@ -13,7 +13,7 @@ from homeassistant.util import dt as dt_util
 from . import P2PQuakeConfigEntry
 from .entity import P2PQuakeEntity
 
-ATTR_KEYS = ("event_id", "serial", "cancelled", "test", "origin_time", "hypocenter", "source")
+ATTR_KEYS = ("event_id", "serial", "cancelled", "test", "origin_time", "hypocenter", "source", "issue_delay")
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -72,4 +72,6 @@ class LastEewSensor(P2PQuakeEntity, RestoreEntity, SensorEntity):
             "hypocenter": _mapping(quake.get("hypocenter")).get("name"),
             # 経路（ws・rest・wolfx）。serial の番号の意味は経路で違うことがある
             "source": self._runtime.last_eew_source,
+            # 気象庁の発表から受信までの秒数（遅れて届いたかどうか）
+            "issue_delay": self._runtime.last_eew_delay,
         }
