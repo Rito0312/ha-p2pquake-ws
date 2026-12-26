@@ -730,10 +730,10 @@ def sample_eew(home_area: str = "", now: datetime | None = None) -> dict[str, An
     t = now.strftime("%Y/%m/%d %H:%M:%S")
     arrival = (now + timedelta(seconds=10)).strftime("%Y/%m/%d %H:%M:%S")
     areas = [
-        {"name": "東京都２３区", "pref": "東京", "scaleFrom": 50, "scaleTo": 55, "kindCode": "10", "arrivalTime": arrival},
-        {"name": "神奈川県東部", "pref": "神奈川", "scaleFrom": 45, "scaleTo": 50, "kindCode": "10", "arrivalTime": arrival},
-        {"name": "千葉県北西部", "pref": "千葉", "scaleFrom": 45, "scaleTo": 50, "kindCode": "10", "arrivalTime": arrival},
-        {"name": "埼玉県南部", "pref": "埼玉", "scaleFrom": 40, "scaleTo": 45, "kindCode": "10", "arrivalTime": arrival},
+        {"name": "石狩地方中部", "pref": "北海道", "scaleFrom": 50, "scaleTo": 55, "kindCode": "10", "arrivalTime": arrival},
+        {"name": "石狩地方北部", "pref": "北海道", "scaleFrom": 45, "scaleTo": 50, "kindCode": "10", "arrivalTime": arrival},
+        {"name": "石狩地方南部", "pref": "北海道", "scaleFrom": 45, "scaleTo": 50, "kindCode": "10", "arrivalTime": arrival},
+        {"name": "空知地方南部", "pref": "北海道", "scaleFrom": 40, "scaleTo": 45, "kindCode": "10", "arrivalTime": arrival},
     ]
     if home_area and home_area in _areas() and all(a["name"] != home_area for a in areas):
         areas.insert(0, {"name": home_area, "pref": "", "scaleFrom": 45, "scaleTo": 50, "kindCode": "10", "arrivalTime": arrival})
@@ -745,7 +745,7 @@ def sample_eew(home_area: str = "", now: datetime | None = None) -> dict[str, An
         "earthquake": {
             "originTime": t,
             "arrivalTime": t,
-            "hypocenter": {"name": "東京湾（テスト）", "latitude": 35.5, "longitude": 139.8, "depth": 40, "magnitude": 6.5},
+            "hypocenter": {"name": "石狩湾（テスト）", "latitude": 43.4, "longitude": 141.1, "depth": 40, "magnitude": 6.5},
         },
         "areas": areas,
     }

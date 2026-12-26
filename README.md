@@ -128,7 +128,7 @@ HA の起動中に同じ地震の警報と取消を受けた場合は、保留�
 
 | キー | 内容 |
 |---|---|
-| `_area_scales` | 観測点を細分区域ごとにまとめた最大震度（例: `{"東京都２３区": 20}`。震度の値は 10=1, 20=2, 30=3, 40=4, 45=5弱, 50=5強, 55=6弱, 60=6強, 70=7） |
+| `_area_scales` | 観測点を細分区域ごとにまとめた最大震度（例: `{"石狩地方中部": 20}`。震度の値は 10=1, 20=2, 30=3, 40=4, 45=5弱, 50=5強, 55=6弱, 60=6強, 70=7） |
 
 1つの地震について、震度速報・震源に関する情報・各地の震度に関する情報など、複数回発火します。
 
@@ -138,7 +138,7 @@ HA の起動中に同じ地震の警報と取消を受けた場合は、保留�
 
 ## オートメーションの例
 
-地域名は気象庁の緊急地震速報の細分区域名です。`東京都２３区` の部分を自分の地域に置き換えてください。
+地域名は気象庁の緊急地震速報の細分区域名です。`石狩地方中部` の部分を自分の地域に置き換えてください。
 
 ```yaml
 triggers:
@@ -151,7 +151,7 @@ conditions:
          and not trigger.event.data.get('cancelled', false)
          and not trigger.event.data.get('test', false)
          and (trigger.event.data.get('areas') or [])
-             | selectattr('name', 'search', '東京都２３区') | list | count > 0 }}
+             | selectattr('name', 'search', '石狩地方中部') | list | count > 0 }}
 actions:
   - action: light.turn_on
     target:
@@ -161,25 +161,25 @@ actions:
 ### 画面付き端末に画像を出す例（TECHO5 の Echo Show）
 
 統合のオプションで「自宅の地域」を選んでおきます。画像は少し遅れて更新されるので、文字の通知を先に出し、
-画像の更新を待ってから画像を出します。ESPHome の機器名（`living`）は自分のものに置き換えてください。
+画像の更新を待ってから画像を出します。ESPHome の機器名（`my_display`）は自分のものに置き換えてください。
 TECHO5 が画像エンティティを取得するには、事前に `esphome.<機器名>_home_assistant` で HA の URL とトークンを設定しておく必要があります。
 続報で表示を更新できるよう、`mode: restart` にします（既定の `single` では、画像を待っている間に届いた続報が捨てられます）。
 
 ```yaml
 mode: restart
 actions:
-  - action: esphome.living_notify
+  - action: esphome.my_display_notify
     data: {title: 緊急地震速報, message: 強い揺れに警戒, icon: "mdi:alert", chime: true, speak: "", tag: eew, seconds: 0}
   # 画像がこの速報の分に更新されるまで待つ（先に更新されていればすぐ進む）
   - wait_template: >
       {{ states.image.p2pquake_ws_eew_map.last_changed >= as_datetime(trigger.event.data._received_at) }}
     timeout: 5
     continue_on_timeout: false
-  - action: esphome.living_notify_picture
+  - action: esphome.my_display_notify_picture
     data: {title: "", message: "", picture: image.p2pquake_ws_eew_map, chime: false, speak: "", sound: "", tag: eew, seconds: 0}
 ```
 
-地震情報を出す例（東京都２３区で震度1以上、または全国で震度4以上のとき。10分で消える）:
+地震情報を出す例（石狩地方中部で震度1以上、または全国で震度4以上のとき。10分で消える）:
 
 ```yaml
 mode: restart
@@ -193,13 +193,13 @@ conditions:
     value_template: >
       {% set s = trigger.event.data.get('_area_scales') or {} %}
       {{ (trigger.event.data.get('earthquake') or {}).get('maxScale', -1) >= 40
-         or s.get('東京都２３区', 0) >= 10 }}
+         or s.get('石狩地方中部', 0) >= 10 }}
 actions:
   - wait_template: >
       {{ states.image.p2pquake_ws_quake_map.last_changed >= as_datetime(trigger.event.data._received_at) }}
     timeout: 10
     continue_on_timeout: false
-  - action: esphome.living_notify_picture
+  - action: esphome.my_display_notify_picture
     data: {title: "", message: "", picture: image.p2pquake_ws_quake_map, chime: false, speak: "", sound: "", tag: quake, seconds: 600}
 ```
 

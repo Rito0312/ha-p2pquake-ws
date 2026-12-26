@@ -614,11 +614,11 @@ async def test_home_area_change_does_not_reconnect(hass: HomeAssistant):
         runtime = entry.runtime_data
         result = await hass.config_entries.options.async_init(entry.entry_id)
         await hass.config_entries.options.async_configure(
-            result["flow_id"], {CONF_ENDPOINT: ENDPOINT_PRODUCTION, "image": True, "home_area": "東京都２３区"}
+            result["flow_id"], {CONF_ENDPOINT: ENDPOINT_PRODUCTION, "image": True, "home_area": "石狩地方中部"}
         )
         await hass.async_block_till_done()
         assert entry.runtime_data is runtime  # 読み込み直していない（WebSocket を切っていない）
-        assert runtime.home_area == "東京都２３区"
+        assert runtime.home_area == "石狩地方中部"
         assert await hass.config_entries.async_unload(entry.entry_id)
 
 
