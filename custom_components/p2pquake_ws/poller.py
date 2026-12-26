@@ -45,6 +45,8 @@ STARTUP_EEW_MAX_AGE = 180.0
 # setup 以降でも、これより古い情報は発火しない（障害から戻ったときに古い情報を流さない）
 MAX_AGE = {556: 600.0, 551: 1800.0}
 CLOCK_SKEW_WARN = 120.0
+# 緊急地震速報の取得（10 秒ごと）がこの秒数より長く成功していなければ、取得できていないとみなす
+REST_HEALTHY_WITHIN = 60.0
 # 読み込み直しの隙に出た情報として扱う範囲を、unload の時刻より少し前まで広げる（P2P の time との差）
 RESUME_MARGIN = timedelta(seconds=10)
 # unload からこの秒数以内の setup だけを「読み込み直し」とみなす（無効化して何時間も後に有効化した場合は除く）
@@ -312,6 +314,13 @@ class P2PQuakePoller:
         when = parse_time(data.get("time"))
         if when is not None and (self.last_quake_time is None or when > self.last_quake_time):
             self._quake_state["last_time"] = when
+
+
+def rest_healthy(poller: P2PQuakePoller | None) -> bool:
+    """JSON API で緊急地震速報を取得できているか（時刻で判定する。取得タスクが止まっても True のまま残らない）."""
+    if poller is None or not poller.alive or poller.last_success is None:
+        return False
+    return time.monotonic() - poller.last_success < REST_HEALTHY_WITHIN
 
 
 def _retry_after(value: str | None) -> float:

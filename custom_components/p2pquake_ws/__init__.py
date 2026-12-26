@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from homeassistant.config_entries import ConfigEntry
@@ -25,14 +25,14 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
 
 from . import render
 from .client import Deduplicator, P2PQuakeClient, message_id
 from .ingest import SOURCE_WOLFX, SOURCE_WS, Ingest
-from .poller import JST, RESUME_WITHIN, P2PQuakePoller, parse_time
+from .poller import JST, RESUME_WITHIN, P2PQuakePoller, parse_time, rest_healthy
 from .wolfx import QUERY_LATEST, WOLFX_EEW_URL, WOLFX_STALL_TIMEOUT, WolfxConverter
 from .const import (
     CODE_EEW,
@@ -63,6 +63,10 @@ STARTUP_FLUSH_DELAY = 10.0
 STARTUP_MAX_AGE = 180.0
 ISSUE_SANDBOX = "sandbox_endpoint"
 ISSUE_ASSETS = "image_assets"
+# どの経路でも受け取れない状態がこれだけ続いたら「修理」に出す（1分ごとに確かめる）
+ISSUE_NO_ROUTE = "no_route"
+NO_ROUTE_AFTER = timedelta(minutes=5)
+NO_ROUTE_CHECK = timedelta(minutes=1)
 # 画像の機能のエンティティ（画像をオフにしたら登録から外す）
 IMAGE_ENTITY_KEYS = (("image", "eew_map"), ("image", "quake_map"), ("button", "test_image"))
 
@@ -482,6 +486,39 @@ async def async_setup_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> 
 
         poller_task.add_done_callback(_on_poller_done)
         entry.async_on_unload(poller.stop)
+
+    down_since: datetime | None = None
+
+    @callback
+    def _check_routes(_now: Any = None) -> None:
+        """WebSocket・JSON API・Wolfx のどれでも受け取れない状態が続いたら「修理」に出す.
+
+        接続のセンサーが off になるだけでは、警報が来ない状態に気づきにくいため。
+        """
+        nonlocal down_since
+        if (
+            client.connected
+            or rest_healthy(runtime.poller)
+            or (runtime.wolfx_client is not None and runtime.wolfx_client.connected)
+        ):
+            down_since = None
+            ir.async_delete_issue(hass, DOMAIN, ISSUE_NO_ROUTE)
+            return
+        now = dt_util.utcnow()
+        if down_since is None:
+            down_since = now
+        elif now - down_since >= NO_ROUTE_AFTER:
+            ir.async_create_issue(
+                hass,
+                DOMAIN,
+                ISSUE_NO_ROUTE,
+                is_fixable=False,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key=ISSUE_NO_ROUTE,
+            )
+
+    _check_routes()
+    entry.async_on_unload(async_track_time_interval(hass, _check_routes, NO_ROUTE_CHECK))
     entry.async_on_unload(entry.add_update_listener(_async_reload))
     return True
 
@@ -513,9 +550,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) ->
     # 無効化・削除・再読み込みのどれでも警告を消す（再読み込みなら setup で作り直される）
     ir.async_delete_issue(hass, DOMAIN, ISSUE_SANDBOX)
     ir.async_delete_issue(hass, DOMAIN, ISSUE_ASSETS)
+    ir.async_delete_issue(hass, DOMAIN, ISSUE_NO_ROUTE)
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: P2PQuakeConfigEntry) -> None:
     ir.async_delete_issue(hass, DOMAIN, ISSUE_SANDBOX)
     ir.async_delete_issue(hass, DOMAIN, ISSUE_ASSETS)
+    ir.async_delete_issue(hass, DOMAIN, ISSUE_NO_ROUTE)

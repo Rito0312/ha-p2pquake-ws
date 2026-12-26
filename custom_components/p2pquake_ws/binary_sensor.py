@@ -1,7 +1,6 @@
 """接続状態（WebSocket・Wolfx）と取得状態（JSON API、予備の受信）."""
 from __future__ import annotations
 
-import time
 from datetime import timedelta
 from typing import Any
 
@@ -18,9 +17,8 @@ from homeassistant.helpers.event import async_track_time_interval
 from . import P2PQuakeConfigEntry
 from .const import SIGNAL_REST
 from .entity import P2PQuakeEntity
+from .poller import rest_healthy
 
-# 緊急地震速報の取得（10 秒ごと）がこの秒数より長く成功していなければ off
-REST_HEALTHY_WITHIN = 60.0
 REST_RECHECK = timedelta(seconds=30)
 
 
@@ -103,10 +101,7 @@ class RestSensor(P2PQuakeEntity, BinarySensorEntity):
         )
 
     def _healthy(self) -> bool:
-        poller = self._runtime.poller
-        if poller is None or not poller.alive or poller.last_success is None:
-            return False
-        return time.monotonic() - poller.last_success < REST_HEALTHY_WITHIN
+        return rest_healthy(self._runtime.poller)
 
     @property
     def is_on(self) -> bool:

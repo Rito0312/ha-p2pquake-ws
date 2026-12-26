@@ -82,6 +82,10 @@
     "image_assets": {
       "title": "Image files could not be loaded",
       "description": "The map, observation-point table or font files could not be loaded, so no images (image.p2pquake_ws_eew_map etc.) are being created. EEW and earthquake information events are still fired as usual. Re-download the integration in HACS and restart Home Assistant."
+    },
+    "no_route": {
+      "title": "Earthquake Early Warnings cannot be received",
+      "description": "None of the sources (P2PQuake WebSocket, JSON API, Wolfx) has been reachable for more than 5 minutes, so Earthquake Early Warnings will not arrive in Home Assistant. Rely on your phone's emergency alerts, TV or radio, and check the internet connection. This message disappears when any source is reachable again."
     }
   }
 }

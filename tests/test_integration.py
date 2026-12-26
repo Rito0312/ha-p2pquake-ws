@@ -828,7 +828,7 @@ async def test_rest_health_sensor(hass: HomeAssistant):
     clock = {"t": 5000.0}
     entry = _entry(hass)
     with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never), patch(
-        "custom_components.p2pquake_ws.binary_sensor.time.monotonic", lambda: clock["t"]
+        "custom_components.p2pquake_ws.poller.time.monotonic", lambda: clock["t"]
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
@@ -1269,3 +1269,62 @@ async def test_cancel_during_startup_drops_held_warning(hass: HomeAssistant):
         await hass.async_block_till_done()
         assert events == []
         assert [ev["cancelled"] for _, ev in entry.runtime_data.pending] == [True]
+
+
+# ---- 受け取れない状態・遅れに気づけるか ----
+
+
+async def _minutes(hass: HomeAssistant, freezer, n: int) -> None:
+    from datetime import timedelta
+
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    for _ in range(n):
+        freezer.tick(timedelta(minutes=1))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+
+
+def _no_route_issue(hass: HomeAssistant) -> bool:
+    from homeassistant.helpers import issue_registry as ir
+
+    return ir.async_get(hass).async_get_issue(DOMAIN, "no_route") is not None
+
+
+async def test_repair_issue_when_every_route_is_down(hass: HomeAssistant, freezer):
+    """全部の経路が5分つながらなければ「修理」に出し、どれか1つでも戻れば消す."""
+    entry = _entry(hass)
+    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        runtime = entry.runtime_data
+        await _minutes(hass, freezer, 4)
+        assert not _no_route_issue(hass)  # 短い切断では出さない
+        await _minutes(hass, freezer, 2)
+        assert _no_route_issue(hass)
+        # 2本目の経路だけでも戻れば消す
+        runtime.wolfx_client._set_connected(True)
+        await _minutes(hass, freezer, 1)
+        assert not _no_route_issue(hass)
+        # もう一度全部切れて、出たまま外しても残らない
+        runtime.wolfx_client._set_connected(False)
+        await _minutes(hass, freezer, 7)
+        assert _no_route_issue(hass)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        assert not _no_route_issue(hass)
+
+
+async def test_no_repair_issue_while_rest_works(hass: HomeAssistant, freezer):
+    """WebSocket が2本とも切れていても、JSON API で取れていれば出さない."""
+    import time
+
+    entry = _entry(hass)
+    with patch("custom_components.p2pquake_ws.client.P2PQuakeClient.run", _never):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        for _ in range(8):
+            entry.runtime_data.poller.last_success = time.monotonic() + 60
+            await _minutes(hass, freezer, 1)
+        assert not _no_route_issue(hass)
+        assert await hass.config_entries.async_unload(entry.entry_id)
